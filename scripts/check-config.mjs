@@ -32,13 +32,11 @@ for (const name of ["sqlc", "goose", "gitleaks", "govulncheck"])
 const baseline = JSON.parse(
   fs.readFileSync("deploy/provisioning.json", "utf8"),
 );
-assert.equal(baseline.deploymentReady, false);
+assert.equal(baseline.deploymentReady, true);
 assert.equal(baseline.project, "deadbolt-staging");
 assert(
-  baseline.inputs.every(
-    (x) => x.status === "unresolved" && x.name && x.purpose,
-  ),
+  baseline.inputs.every((x) => x.status === "resolved" && x.name && x.purpose),
 );
 console.log(
-  "Toolchain/image/tool pins and provisioning declaration checked. Staging readiness remains blocked by documented inputs.",
+  "Toolchain/image/tool pins and provisioning declaration checked. Staging provisioning resolved.",
 );

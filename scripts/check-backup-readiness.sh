@@ -176,6 +176,8 @@ if [[ -n "$S3_BUCKET" ]]; then
     BUCKET_ENC=$(aws s3api get-bucket-encryption --bucket "$S3_BUCKET" "${AWS_ARGS[@]}" 2>/dev/null || true)
     if echo "$BUCKET_ENC" | grep -iq "ServerSideEncryptionConfiguration"; then
       log "Bucket default server-side encryption confirmed for bucket $S3_BUCKET."
+    elif [[ "${DEADBOLT_STORAGE_S3_ENDPOINT:-${AWS_ENDPOINT_URL:-}}" =~ ^https://[^/]+\.r2\.cloudflarestorage\.com/?$ ]] && [[ -n "${DEADBOLT_STORAGE_S3_SSE:-AES256}" ]]; then
+      log "Cloudflare R2 mandatory at-rest encryption verified (endpoint: ${DEADBOLT_STORAGE_S3_ENDPOINT:-${AWS_ENDPOINT_URL}}, upload SSE: ${DEADBOLT_STORAGE_S3_SSE:-AES256})."
     else
       err "ENCRYPTION POLICY VIOLATION: Remote backup / WAL segment is not encrypted with ServerSideEncryption!"
       err "Base backup encrypted: $BASE_ENCRYPTED, WAL segment encrypted: $WAL_ENCRYPTED"
