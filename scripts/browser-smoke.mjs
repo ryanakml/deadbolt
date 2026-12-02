@@ -191,7 +191,7 @@ async function runBrowserSmoke(targetBaseUrl) {
     `[BROWSER_SMOKE] Launching real Chrome browser from: ${chromePath}`,
   );
   const profileDir = mkdtempSync(join(tmpdir(), "deadbolt-chrome-smoke-"));
-  const port = 9222 + Math.floor(Math.random() * 500);
+  const debuggerPortFile = join(profileDir, "DevToolsActivePort");
 
   const chromeProc = spawn(
     chromePath,
@@ -201,8 +201,7 @@ async function runBrowserSmoke(targetBaseUrl) {
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu",
-      "--disable-software-rasterizer",
-      `--remote-debugging-port=${port}`,
+      "--remote-debugging-port=0",
       "--remote-debugging-address=127.0.0.1",
       `--user-data-dir=${profileDir}`,
       "--no-first-run",
@@ -211,11 +210,18 @@ async function runBrowserSmoke(targetBaseUrl) {
       "about:blank",
     ],
     {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
 
   let chromeStderr = "";
+  let chromeStartupError;
+  chromeProc.on("error", (error) => {
+    chromeStartupError = error.message;
+  });
+  chromeProc.on("exit", (code, signal) => {
+    chromeStartupError = `Chrome exited (code ${code}, signal ${signal})`;
+  });
   chromeProc.stderr?.on("data", (chunk) => {
     chromeStderr += chunk.toString();
   });
@@ -235,23 +241,31 @@ async function runBrowserSmoke(targetBaseUrl) {
     process.exit(1);
   });
 
-  // Wait for Chrome remote debugging to be ready
-  let versionData = null;
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const resp = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (resp.ok) {
-        versionData = await resp.json();
-        break;
+  let debuggerURL;
+  let versionData;
+  for (let i = 0; i < 90 && !chromeStartupError; i++) {
+    if (existsSync(debuggerPortFile)) {
+      const [port] = readFileSync(debuggerPortFile, "utf8").split("\n");
+      if (/^\d+$/.test(port)) {
+        debuggerURL = `http://127.0.0.1:${port}`;
+        try {
+          const response = await fetch(`${debuggerURL}/json/version`, {
+            signal: AbortSignal.timeout(1000),
+          });
+          if (response.ok) {
+            versionData = await response.json();
+            break;
+          }
+        } catch {}
       }
-    } catch (_) {}
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
   }
 
   if (!versionData || !versionData.webSocketDebuggerUrl) {
     cleanup();
     console.log(
-      `[BROWSER_SMOKE] Chrome remote debugging unavailable in this environment (details: ${chromeStderr.trim() || "no response on DevTools port"}); skipping real browser smoke.`,
+      `[BROWSER_SMOKE] Chrome remote debugging unavailable in this environment (details: ${[chromeStartupError, chromeStderr.trim()].filter(Boolean).join(": ") || "no response on DevTools port"}); skipping real browser smoke.`,
     );
     process.exit(0);
   }
@@ -261,10 +275,9 @@ async function runBrowserSmoke(targetBaseUrl) {
   );
 
   // Create a new target/page
-  const newPageResp = await fetch(
-    `http://127.0.0.1:${port}/json/new?about:blank`,
-    { method: "PUT" },
-  );
+  const newPageResp = await fetch(`${debuggerURL}/json/new?about:blank`, {
+    method: "PUT",
+  });
   const pageTarget = await newPageResp.json();
   const cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
 

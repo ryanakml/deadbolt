@@ -8,36 +8,36 @@ remains incomplete.
 
 ## Failure matrix
 
-| Case | Automated fixture                                                                                                               | Expected visible result                                                                                                        |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| F-01 | `TestCreateRunPreCommitFailureRollsBack`, `TestCreateRunPostCommitFailureReplaysSameID`                                         | An uncommitted run is absent. Replaying a committed request returns its original ID.                                           |
-| F-02 | `TestOutboxPublishCrashAndRedeliverySafety`                                                                                     | A duplicate broker hint never creates a second active attempt.                                                                 |
-| F-03 | `TestReconcileReadyWorkSurvivesBrokerDataLossAndIsIdempotent`                                                                   | Committed work remains discoverable while transport is degraded.                                                               |
-| F-04 | `TestConcurrentAuthenticatedClaimsHaveOneAuthority`                                                                             | Exactly one lease is admitted.                                                                                                 |
-| F-05 | `TestM2_TwoWorkerABCRecoveryKillDuringB`                                                                                        | B recovers after loss and completed A is preserved.                                                                            |
-| F-06 | `TestWorkerRunningLeaseExpiryAndDurableRecovery`                                                                                | A stale owner cannot renew or complete a reassigned attempt.                                                                   |
-| F-07 | `TestM2_UnknownExternalEffectLostResponseHoldsForReconciliation`                                                                | The unknown result requires reconciliation.                                                                                    |
-| F-08 | `TestCompletionPostCommitFailureReplaysWithoutDuplicateEffects`, `TestCompletionDigestConflictAfterCommit`                      | Identical completion replays. Changed completion conflicts.                                                                    |
-| F-09 | `TestRetryBackoffPersistsTimerAndFires`, `TestDelaySchedulerRestartUsesPersistedTimer`                                          | Persisted due times survive restart and fire once.                                                                             |
-| F-10 | `TestReadyzDatabaseFailure`, `TestReconcileReadyWorkFailsClosedWhenDatabaseUnavailable`                                         | Readiness and scheduler fail closed. A coupled live-agent and host database-outage run remains open.                           |
-| F-11 | `TestRunPinningAcrossRollbackAndPointerMove`                                                                                    | Existing runs retain the original deployment.                                                                                  |
-| F-12 | `TestCancelCompletionFirstPreserved`, `TestCancelFirstRejectsLateResult`                                                        | The first valid terminal transition wins.                                                                                      |
-| F-13 | `TestPauseClaimTransactionOrdering`, `TestPausedRetryDueAtPreservedSingleRefire`                                                | Pause fences claims and preserves the timer's original due time.                                                               |
-| F-14 | `TestApproval_ConcurrentDecisionsSingleWinner`, `TestApproval_ExpiryUsesDatabaseTimeBeforeSweeper`                              | One decision wins and the expired approval remains closed.                                                                     |
-| F-15 | `TestParallelFailFast_RealAgent`                                                                                                | Failed branch stops live siblings and preserves committed output.                                                              |
-| F-16 | `TestChoiceMerge_RealAgent_SelectedBranch`, `TestChoiceMerge_MergeIgnoresUnselectedInternalDep`                                 | The selected branch alone satisfies the join.                                                                                  |
-| F-17 | `TestScheduleOverlapAndMisfireAccounting`                                                                                       | Affected occurrences are recorded with overlap or misfire reasons.                                                             |
-| F-18 | `TestRunInspectorSSEReconnectAndCatchUp`, `TestRunInspectorSSERetentionGapResync`, `TestRunInspectorCrossTenantStreamRejection` | Authorized streams catch up or resync after retention. Foreign streams are denied.                                             |
-| F-19 | `TestWebhookRetryBackoffAndTerminalStatus`, `TestWebhookReceiverAcceptsBeforeResponseTimeout`                                   | After the receiver accepts and the response times out, retry preserves the event and delivery IDs and deduplicates the effect. |
-| F-20 | `TestArtifactOrphanGCCollectsSafely`, `TestCompleteVsGCRaceNoDanglingReference`                                                 | Orphans are collected and retained references stay usable.                                                                     |
-| F-21 | `TestRunInspectorCrossTenantIsolation`, `TestWorkerGatewayAuthAndScopeBoundaries`, `TestArtifactOwnershipAndIsolation`          | Foreign resources return scope-appropriate denial without disclosing payloads.                                                 |
-| F-22 | `TestCreateRunTokenBucketRefillAndAdmission429`, `TestClaimConcurrencyCapsAndQuotaWait`                                         | Admission returns the retry hint and accepted work waits for a slot.                                                           |
-| F-23 | `TestWorkerReconnectFencesPreviousSessions`, `TestConsecutiveMinorCompatibilityAndUnsupportedMajorRejection`                    | Previous credentials are fenced and supported versions remain usable.                                                          |
-| F-24 | `TestDisasterRecoveryExternalEffectSurvivesRestore`, `TestDatabasePointInTimeRecoveryDrill`                                     | The older database can coexist with a later provider effect. The restored run requires reconciliation.                         |
-| F-25 | `TestTelemetryOutageDoesNotBlockRun`, `TestLogPressurePreservesCorrectnessEvents`                                               | Diagnostics can drop while execution state remains available.                                                                  |
-| F-26 | `TestActiveRunMigrationAndReadinessRollback`                                                                                    | Bad readiness prevents selection. A compatible previous binary completes the original attempt on the expanded schema.          |
-| F-27 | `TestConnectionPoolReuseF27`                                                                                                    | Reused connections reveal only the active scope.                                                                               |
-| F-28 | `TestM3_InvalidMappingAndSchema`, `TestReconcile_MappingFailureAfterRestart`                                                    | Invalid execution data fails with actionable typed detail.                                                                     |
+| Case | Automated fixture                                                                                                               | Expected visible result                                                                                                                  |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| F-01 | `TestCreateRunPreCommitFailureRollsBack`, `TestCreateRunPostCommitFailureReplaysSameID`                                         | An uncommitted run is absent. Replaying a committed request returns its original ID.                                                     |
+| F-02 | `TestOutboxPublishCrashAndRedeliverySafety`                                                                                     | A duplicate broker hint never creates a second active attempt.                                                                           |
+| F-03 | `TestReconcileReadyWorkSurvivesBrokerDataLossAndIsIdempotent`                                                                   | Committed work remains discoverable while transport is degraded.                                                                         |
+| F-04 | `TestConcurrentAuthenticatedClaimsHaveOneAuthority`                                                                             | Exactly one lease is admitted.                                                                                                           |
+| F-05 | `TestM2_TwoWorkerABCRecoveryKillDuringB`                                                                                        | B recovers after loss and completed A is preserved.                                                                                      |
+| F-06 | `TestWorkerRunningLeaseExpiryAndDurableRecovery`                                                                                | A stale owner cannot renew or complete a reassigned attempt.                                                                             |
+| F-07 | `TestM2_UnknownExternalEffectLostResponseHoldsForReconciliation`                                                                | The unknown result requires reconciliation.                                                                                              |
+| F-08 | `TestCompletionPostCommitFailureReplaysWithoutDuplicateEffects`, `TestCompletionDigestConflictAfterCommit`                      | Identical completion replays. Changed completion conflicts.                                                                              |
+| F-09 | `TestRetryBackoffPersistsTimerAndFires`, `TestDelaySchedulerRestartUsesPersistedTimer`                                          | Persisted due times survive restart and fire once.                                                                                       |
+| F-10 | `TestWorkerStopsAndRecoversDuringDatabaseOutage`, `TestReconcileReadyWorkFailsClosedWhenDatabaseUnavailable`                    | Readiness and admission return 503. A live Agent loses heartbeats, stops its Node task, and resumes the run after PostgreSQL reconnects. |
+| F-11 | `TestRunPinningAcrossRollbackAndPointerMove`                                                                                    | Existing runs retain the original deployment.                                                                                            |
+| F-12 | `TestCancelCompletionFirstPreserved`, `TestCancelFirstRejectsLateResult`                                                        | The first valid terminal transition wins.                                                                                                |
+| F-13 | `TestPauseClaimTransactionOrdering`, `TestPausedRetryDueAtPreservedSingleRefire`                                                | Pause fences claims and preserves the timer's original due time.                                                                         |
+| F-14 | `TestApproval_ConcurrentDecisionsSingleWinner`, `TestApproval_ExpiryUsesDatabaseTimeBeforeSweeper`                              | One decision wins and the expired approval remains closed.                                                                               |
+| F-15 | `TestParallelFailFast_RealAgent`                                                                                                | Failed branch stops live siblings and preserves committed output.                                                                        |
+| F-16 | `TestChoiceMerge_RealAgent_SelectedBranch`, `TestChoiceMerge_MergeIgnoresUnselectedInternalDep`                                 | The selected branch alone satisfies the join.                                                                                            |
+| F-17 | `TestScheduleOverlapAndMisfireAccounting`                                                                                       | Affected occurrences are recorded with overlap or misfire reasons.                                                                       |
+| F-18 | `TestRunInspectorSSEReconnectAndCatchUp`, `TestRunInspectorSSERetentionGapResync`, `TestRunInspectorCrossTenantStreamRejection` | Authorized streams catch up or resync after retention. Foreign streams are denied.                                                       |
+| F-19 | `TestWebhookRetryBackoffAndTerminalStatus`, `TestWebhookReceiverAcceptsBeforeResponseTimeout`                                   | After the receiver accepts and the response times out, retry preserves the event and delivery IDs and deduplicates the effect.           |
+| F-20 | `TestArtifactOrphanGCCollectsSafely`, `TestCompleteVsGCRaceNoDanglingReference`                                                 | Orphans are collected and retained references stay usable.                                                                               |
+| F-21 | `TestRunInspectorCrossTenantIsolation`, `TestWorkerGatewayAuthAndScopeBoundaries`, `TestArtifactOwnershipAndIsolation`          | Foreign resources return scope-appropriate denial without disclosing payloads.                                                           |
+| F-22 | `TestCreateRunTokenBucketRefillAndAdmission429`, `TestClaimConcurrencyCapsAndQuotaWait`                                         | Admission returns the retry hint and accepted work waits for a slot.                                                                     |
+| F-23 | `TestWorkerReconnectFencesPreviousSessions`, `TestConsecutiveMinorCompatibilityAndUnsupportedMajorRejection`                    | Previous credentials are fenced and supported versions remain usable.                                                                    |
+| F-24 | `TestDisasterRecoveryExternalEffectSurvivesRestore`, `TestDatabasePointInTimeRecoveryDrill`                                     | The older database can coexist with a later provider effect. The restored run requires reconciliation.                                   |
+| F-25 | `TestTelemetryOutageDoesNotBlockRun`, `TestLogPressurePreservesCorrectnessEvents`                                               | Diagnostics can drop while execution state remains available.                                                                            |
+| F-26 | `TestActiveRunMigrationAndReadinessRollback`                                                                                    | Bad readiness prevents selection. A compatible previous binary completes the original attempt on the expanded schema.                    |
+| F-27 | `TestConnectionPoolReuseF27`                                                                                                    | Reused connections reveal only the active scope.                                                                                         |
+| F-28 | `TestM3_InvalidMappingAndSchema`, `TestReconcile_MappingFailureAfterRestart`                                                    | Invalid execution data fails with actionable typed detail.                                                                               |
 
 ## Requirement and invariant ownership
 
@@ -70,5 +70,18 @@ go test ./tests/integration/... -count=1
 Use a pinned candidate for hosted browser acceptance. Record its digest,
 manual screen-reader findings, contrast checks, slow network and reconnect
 behavior, and observed concurrent actions. The browser fixture covers a
-sample of the accessibility contract. Hosted acceptance, real engineer
-onboarding, and F-10's combined outage remain acceptance gaps.
+sample of the accessibility contract. Hosted acceptance and real engineer
+onboarding remain open.
+
+## Database outage verification
+
+The F-10 fixture interrupts the control plane's PostgreSQL connections over
+TCP while a real Worker Agent and Node child are running. An independent
+connection verifies that the durable lease does not renew. The Agent aborts
+the child while the connection is down and completes the run with a new
+attempt after PostgreSQL reconnects.
+
+```sh
+pnpm --filter @runtime/runner build
+go test -v ./tests/integration -run '^TestWorkerStopsAndRecoversDuringDatabaseOutage$' -count=1
+```

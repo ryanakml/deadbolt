@@ -69,7 +69,11 @@ func (h *HTTPHandler) RequireWorkerSession(next http.HandlerFunc) http.HandlerFu
 				h.writeError(w, r, http.StatusUnauthorized, "SESSION_EXPIRED", "Session has expired", false)
 				return
 			}
-			h.writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid session token", false)
+			if errors.Is(err, ErrUnauthorized) {
+				h.writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid session token", false)
+				return
+			}
+			h.writeError(w, r, http.StatusServiceUnavailable, "AUTHENTICATION_UNAVAILABLE", "Worker session verification is unavailable", true)
 			return
 		}
 
