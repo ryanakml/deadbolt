@@ -4,10 +4,12 @@ package scheduling
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
+	"github.com/jackc/pgx/v5"
 )
 
 // acquireAdmissionLock takes the environment row before the schedule, as
@@ -16,6 +18,9 @@ func acquireAdmissionLock(ctx context.Context, tx storage.Tx, envID string) erro
 	var deletionMode *string
 	if err := tx.QueryRow(ctx, `SELECT project_deletion_mode
 		FROM environment_admissions WHERE environment_id=$1::uuid FOR UPDATE`, envID).Scan(&deletionMode); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrScheduleNotFound
+		}
 		return err
 	}
 	if deletionMode != nil {
