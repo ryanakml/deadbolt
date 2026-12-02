@@ -103,6 +103,7 @@ services:
           - deadbolt-control-plane-blue
     environment:
       RUNTIME_MODE: hosted
+      DEADBOLT_WEBHOOK_ENCRYPTION_KEY: ${DEADBOLT_WEBHOOK_ENCRYPTION_KEY:-}
       DEV_AUTH_ENABLED: "false"
       COOKIE_SECURE: "true"
       LISTEN_ADDR: "0.0.0.0:8080"
@@ -153,6 +154,7 @@ services:
           - deadbolt-control-plane-green
     environment:
       RUNTIME_MODE: hosted
+      DEADBOLT_WEBHOOK_ENCRYPTION_KEY: ${DEADBOLT_WEBHOOK_ENCRYPTION_KEY:-}
       DEV_AUTH_ENABLED: "false"
       COOKIE_SECURE: "true"
       LISTEN_ADDR: "0.0.0.0:8080"

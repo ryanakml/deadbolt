@@ -186,6 +186,12 @@ func run() error {
 			"      Valid DevKeyPath if configured", err)
 	}
 
+	if runtimeMode == auth.ModeHosted {
+		if _, err := webhooks.ConfiguredMasterKey(); err != nil {
+			return fmt.Errorf("hosted mode requires DEADBOLT_WEBHOOK_ENCRYPTION_KEY: %w", err)
+		}
+	}
+
 	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if dbURL == "" && runtimeMode == auth.ModeHosted {
 		return errors.New("DATABASE_URL is required in hosted mode\n" +

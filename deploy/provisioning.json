@@ -83,6 +83,11 @@
       "purpose": "Public CLI client using PKCE and loopback redirect"
     },
     {
+      "name": "DEADBOLT_WEBHOOK_ENCRYPTION_KEY",
+      "status": "unresolved",
+      "purpose": "Explicit hosted 32-byte webhook signing-secret encryption key, delivered privately from the approved secret store"
+    },
+    {
       "name": "DEADBOLT_SECRET_MANAGER",
       "status": "unresolved",
       "purpose": "Cloud platform secret-manager selection and workload access"

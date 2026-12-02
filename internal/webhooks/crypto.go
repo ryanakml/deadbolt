@@ -25,20 +25,29 @@ var (
 	ErrSignatureMismatch = errors.New("webhook signature does not match expected HMAC")
 )
 
-// DefaultMasterKey returns the 32-byte master key configured via environment,
-// or a deterministic fallback key for testing/local-dev.
-func DefaultMasterKey() []byte {
+// ConfiguredMasterKey returns the explicit signing-secret encryption key.
+// Hosted startup must reject missing or invalid configuration.
+func ConfiguredMasterKey() ([]byte, error) {
 	k := os.Getenv("DEADBOLT_WEBHOOK_ENCRYPTION_KEY")
 	if len(k) == 64 {
 		// Hex encoded 32 bytes
 		if b, err := hex.DecodeString(k); err == nil && len(b) == 32 {
-			return b
+			return b, nil
 		}
 	}
 	if len(k) == 32 {
-		return []byte(k)
+		return []byte(k), nil
 	}
-	// Deterministic fallback for dev/testing
+	return nil, ErrInvalidMasterKey
+}
+
+// DefaultMasterKey keeps a deterministic fallback for local development and tests.
+// The hosted binary validates the explicit key before binding any listener.
+func DefaultMasterKey() []byte {
+	if key, err := ConfiguredMasterKey(); err == nil {
+		return key
+	}
+
 	h := sha256.Sum256([]byte("deadbolt-default-webhook-master-key-seed"))
 	return h[:]
 }
