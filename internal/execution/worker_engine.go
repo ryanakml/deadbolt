@@ -14,6 +14,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
 	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/telemetry"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 	"github.com/jackc/pgx/v5"
@@ -781,6 +782,7 @@ func failRunForStepTx(ctx context.Context, tx storage.Tx, organizationID, runID,
 // WAITING/RETRY_BACKOFF, so only one firer wins. Guard failures (paused, hold,
 // cancelling, terminal) keep the timer PENDING with its original due_at.
 func (e *WorkerEngine) FireDueRetryTimers(ctx context.Context, organizationID string) (int, error) {
+	started := time.Now()
 	var fired int
 	var affected []string
 	err := e.pool.WithTenantTx(ctx, organizationID, func(ctx context.Context, tx storage.Tx) error {
@@ -795,9 +797,10 @@ func (e *WorkerEngine) FireDueRetryTimers(ctx context.Context, organizationID st
 	if err != nil {
 		return 0, err
 	}
-	if e.hub != nil {
-		for _, rID := range affected {
-			e.hub.Publish(rID)
+	for _, runID := range affected {
+		telemetry.Operation(ctx, "timer.retry_fired", runID, "", "", started)
+		if e.hub != nil {
+			e.hub.Publish(runID)
 		}
 	}
 	return fired, nil
@@ -807,6 +810,7 @@ func (e *WorkerEngine) FireDueRetryTimers(ctx context.Context, organizationID st
 // step success, downstream evaluation, and terminal settlement share one
 // transaction, so duplicate schedulers can produce only one logical action.
 func (e *WorkerEngine) FireDueDelayTimers(ctx context.Context, organizationID string) (int, error) {
+	started := time.Now()
 	var fired int
 	var affected []string
 	err := e.pool.WithTenantTx(ctx, organizationID, func(ctx context.Context, tx storage.Tx) error {
@@ -901,8 +905,9 @@ func (e *WorkerEngine) FireDueDelayTimers(ctx context.Context, organizationID st
 	if err != nil {
 		return 0, err
 	}
-	if e.hub != nil {
-		for _, runID := range affected {
+	for _, runID := range affected {
+		telemetry.Operation(ctx, "timer.delay_fired", runID, "", "", started)
+		if e.hub != nil {
 			e.hub.Publish(runID)
 		}
 	}
@@ -1111,6 +1116,7 @@ func (e *WorkerEngine) verifyPendingClaimsOutsideTx(ctx context.Context, orgID s
 }
 
 func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionContext, req *worker.PollRequestDTO) (*worker.PollResponseDTO, error) {
+	started := time.Now()
 	if req.WorkerID != session.WorkerID || req.SessionID != session.SessionID {
 		return nil, worker.ErrUnauthorized
 	}
@@ -1661,6 +1667,12 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 	if err != nil {
 		return nil, err
 	}
+	for i := range assignments {
+		a := &assignments[i]
+		if parent := telemetry.Operation(ctx, "attempt.claimed", a.RunID, a.StepID, a.AttemptID, started, req.RequestID); parent != "" {
+			a.TraceContext.Traceparent = parent
+		}
+	}
 	if e.hub != nil {
 		published := make(map[string]struct{})
 		for _, a := range assignments {
@@ -1678,23 +1690,24 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 }
 
 func (e *WorkerEngine) Start(ctx context.Context, session *worker.WorkerSessionContext, req *worker.StartRequestDTO) (*worker.StartResponseDTO, error) {
+	started := time.Now()
 	if req.WorkerID != session.WorkerID || req.SessionID != session.SessionID {
 		return nil, worker.ErrUnauthorized
 	}
 	var deadline time.Time
-	var runID string
+	var runID, stepID string
 	err := e.pool.WithTenantTx(ctx, session.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
 		var status, ownerSession string
 		var epoch int64
 		var claimDeadline, storedDeadline, runDeadline *time.Time
 		var timeoutMs int64
-		err := tx.QueryRow(ctx, `SELECT r.id::text,a.status,a.epoch,a.session_id::text,
+		err := tx.QueryRow(ctx, `SELECT r.id::text,rs.id::text,a.status,a.epoch,a.session_id::text,
 				a.claim_start_deadline_at,a.deadline_at,a.attempt_timeout_ms,r.deadline_at
 			FROM runs r JOIN run_steps rs ON rs.run_id=r.id AND rs.organization_id=r.organization_id
 			JOIN task_attempts a ON a.step_id=rs.id AND a.organization_id=rs.organization_id
 			WHERE a.id=$1::uuid AND a.organization_id=$2::uuid
 			FOR UPDATE OF r,rs,a`, req.AttemptID, session.OrganizationID).Scan(
-			&runID, &status, &epoch, &ownerSession, &claimDeadline, &storedDeadline, &timeoutMs, &runDeadline)
+			&runID, &stepID, &status, &epoch, &ownerSession, &claimDeadline, &storedDeadline, &timeoutMs, &runDeadline)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return worker.ErrAttemptNotFound
@@ -1752,6 +1765,7 @@ func (e *WorkerEngine) Start(ctx context.Context, session *worker.WorkerSessionC
 		}
 		return nil, err
 	}
+	telemetry.Operation(ctx, "attempt.started", runID, stepID, req.AttemptID, started, req.RequestID)
 	if e.hub != nil {
 		e.hub.Publish(runID)
 	}
@@ -2589,6 +2603,7 @@ func settleRunTerminalTx(ctx context.Context, tx storage.Tx, organizationID, run
 }
 
 func (e *WorkerEngine) Complete(ctx context.Context, session *worker.WorkerSessionContext, req *worker.CompleteRequestDTO) (*worker.CompleteResponseDTO, error) {
+	started := time.Now()
 	if req.WorkerID != session.WorkerID || req.SessionID != session.SessionID {
 		return nil, worker.ErrUnauthorized
 	}
@@ -2605,9 +2620,9 @@ func (e *WorkerEngine) Complete(ctx context.Context, session *worker.WorkerSessi
 	if err != nil || req.ResultDigest != computedDigest {
 		return nil, worker.ErrResultConflict
 	}
-	var runID string
+	var runID, stepID string
 	err = e.pool.WithTenantTx(ctx, session.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
-		var stepID, nodeID, status, ownerSession, workflowName string
+		var nodeID, status, ownerSession, workflowName string
 		var manifestBytes []byte
 		var epoch int64
 		var storedDigest *string
@@ -2834,6 +2849,7 @@ func (e *WorkerEngine) Complete(ctx context.Context, session *worker.WorkerSessi
 		}
 		return nil, err
 	}
+	telemetry.Operation(ctx, "attempt.completed", runID, stepID, req.AttemptID, started, req.RequestID)
 	if e.hub != nil {
 		e.hub.Publish(runID)
 	}

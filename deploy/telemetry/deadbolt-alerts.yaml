@@ -1,0 +1,39 @@
+groups:
+  - name: deadbolt-execution
+    rules:
+      - alert: DeadboltReadyWorkDelayed
+        expr: deadbolt_ready_with_idle_worker_age_seconds > 60
+        labels:
+          severity: warning
+        annotations:
+          summary: Ready task has waited over one minute with an idle compatible worker
+          runbook: broker-outage-and-stuck-work.md
+      - alert: DeadboltOutboxDelayed
+        expr: (deadbolt_outbox_age_seconds > 60) and on (job, instance) (deadbolt_outbox_metrics_available == 1)
+        labels:
+          severity: warning
+        annotations:
+          summary: Outbox publication is over one minute behind
+          runbook: broker-outage-and-stuck-work.md
+      - alert: DeadboltCompatibleWorkerMissing
+        expr: deadbolt_ready_without_worker_age_seconds > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: Ready work has waited over five minutes without a compatible worker
+          runbook: broker-outage-and-stuck-work.md
+      - alert: DeadboltReconciliationHoldOld
+        expr: deadbolt_reconciliation_hold_age_seconds > 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: An open reconciliation hold is over one hour old
+          runbook: backup-and-disaster-recovery.md
+      - alert: DeadboltExecutionMetricsUnavailable
+        expr: "(deadbolt_execution_metrics_available == 0) or (deadbolt_outbox_metrics_available == 0) or absent(deadbolt_execution_metrics_available) or absent(deadbolt_outbox_metrics_available)"
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Execution telemetry is missing or the database scrape failed
+          runbook: observability.md

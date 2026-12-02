@@ -231,10 +231,12 @@ export class DashboardApiClient {
     environment: string,
     cursor?: string,
     limit = 25,
+    filters?: URLSearchParams,
   ): Promise<ListRunsResponse> {
     // environment MUST be the canonical environment UUID. Bare names that
     // exist in several projects are ambiguous and rejected server-side.
-    const params = new URLSearchParams({ environment });
+    const params = new URLSearchParams(filters);
+    params.set("environment", environment);
     if (cursor) params.set("cursor", cursor);
     if (limit) params.set("limit", String(limit));
 

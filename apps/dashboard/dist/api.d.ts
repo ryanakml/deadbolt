@@ -63,7 +63,7 @@ export declare class DashboardApiClient {
     getSession(): Promise<AuthSession | null>;
     switchOrganization(orgId: string): Promise<SwitchOrgResponse>;
     getEnvironmentUsage(environmentId: string): Promise<EnvironmentUsage>;
-    listRuns(environment: string, cursor?: string, limit?: number): Promise<ListRunsResponse>;
+    listRuns(environment: string, cursor?: string, limit?: number, filters?: URLSearchParams): Promise<ListRunsResponse>;
     getRun(runId: string): Promise<RunSnapshot>;
     listWorkers(environment: string, cursor?: string, limit?: number): Promise<ListWorkersResponse>;
     getRunEvents(runId: string, cursor?: number, limit?: number): Promise<RunEventsResponse>;

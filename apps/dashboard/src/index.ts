@@ -91,6 +91,33 @@ if (typeof document !== "undefined") {
 
 function initDashboard(): void {
   const api = new DashboardApiClient();
+  const runFilterForm = document.getElementById(
+    "run-filters",
+  ) as HTMLFormElement | null;
+  const runListMore = document.getElementById(
+    "runs-load-more",
+  ) as HTMLButtonElement | null;
+  let runFilterParams = new URLSearchParams();
+  let runListRequest = 0;
+  runFilterForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = new FormData(runFilterForm);
+    runFilterParams = new URLSearchParams();
+    for (const key of ["reasonCode", "deploymentId", "workerId"]) {
+      const value = String(data.get(key) ?? "").trim();
+      if (value) runFilterParams.set(key, value);
+    }
+    if (data.has("failedOnly")) runFilterParams.set("failedOnly", "true");
+    for (const key of ["createdFrom", "createdBefore"]) {
+      const value = String(data.get(key) ?? "");
+      if (value) runFilterParams.set(key, new Date(value).toISOString());
+    }
+    void loadRunsList(api, getSelectedEnvironmentId(envSelection));
+  });
+  runFilterForm?.addEventListener("reset", () => {
+    runFilterParams = new URLSearchParams();
+    void loadRunsList(api, getSelectedEnvironmentId(envSelection));
+  });
   // Canonical environment selection for the active organization. The
   // selector value is always the environment UUID, never a bare name.
   const envSelection = createEnvironmentSelection();
@@ -626,27 +653,39 @@ function initDashboard(): void {
   async function loadRunsList(
     client: DashboardApiClient,
     envId: string | null,
+    cursor?: string,
   ): Promise<void> {
     const listContainer = document.getElementById("runs-table-body");
     if (!listContainer) return;
+    const request = ++runListRequest;
+    if (runListMore) runListMore.hidden = true;
     // Zero-environment (or not-yet-loaded) state is honest and issues no
     // protected request with an ambiguous/empty environment value.
     if (!envId) {
       renderEnvironmentEmptyState();
       return;
     }
-    listContainer.innerHTML =
-      '<tr><td colspan="5" class="loading">Loading workflow runs...</td></tr>';
+    if (!cursor) {
+      listContainer.innerHTML =
+        '<tr><td colspan="5" class="loading">Loading workflow runs...</td></tr>';
+    }
 
     try {
-      const resp = await client.listRuns(envId);
-      if (resp.items.length === 0) {
+      const resp = await client.listRuns(envId, cursor, 25, runFilterParams);
+      if (request !== runListRequest) return;
+      if (runListMore) {
+        runListMore.hidden = !resp.nextCursor;
+        runListMore.onclick = resp.nextCursor
+          ? () => void loadRunsList(client, envId, resp.nextCursor ?? undefined)
+          : null;
+      }
+      if (resp.items.length === 0 && !cursor) {
         listContainer.innerHTML =
           '<tr><td colspan="5" class="empty-state">No workflow runs found in this environment.</td></tr>';
         return;
       }
 
-      listContainer.innerHTML = "";
+      if (!cursor) listContainer.innerHTML = "";
       for (const run of resp.items) {
         const row = document.createElement("tr");
         row.innerHTML = `
@@ -656,18 +695,13 @@ function initDashboard(): void {
           <td>${run.reasonCode ? escapeHtml(run.reasonCode) : "-"}</td>
           <td>${new Date(run.createdAt).toLocaleString()}</td>
         `;
+        row
+          .querySelector(".inspect-link")
+          ?.addEventListener("click", () => inspectRun(run.id));
         listContainer.appendChild(row);
       }
-
-      listContainer.querySelectorAll(".inspect-link").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          const id = (e.currentTarget as HTMLElement).getAttribute(
-            "data-run-id",
-          );
-          if (id) inspectRun(id);
-        });
-      });
     } catch (err: unknown) {
+      if (request !== runListRequest) return;
       if (isUnauthorized(err)) {
         handleUnauthorized();
         return;

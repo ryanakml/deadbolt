@@ -217,6 +217,10 @@ validate_recovery_state() {
   log "Recovery validation passed: mode=READ_ONLY admission/dispatch/schedules disabled, incidents=$incidents holds=$holds."
 }
 
+# shellcheck source=report-backup-validation.sh
+source "${SCRIPT_DIR}/report-backup-validation.sh"
+trap 'restore_status=$?; report_backup_validation restore "$restore_status" || err "Restore alert delivery failed"' EXIT
+
 if [[ "$DRY_RUN" == "true" ]]; then
   log "DRY RUN mode: validating restore script contracts and parameters..."
   log "DRY RUN mode: target mode=$MODE, target time=${TARGET_TIME:-latest}."
@@ -344,7 +348,7 @@ cleanup() {
     }
   fi
 }
-trap cleanup EXIT
+trap 'restore_status=$?; report_backup_validation restore "$restore_status" || err "Restore alert delivery failed"; cleanup' EXIT
 
 # 2. Identify and fetch latest physical base backup
 log "Locating latest physical base backup (mode=$MODE)..."

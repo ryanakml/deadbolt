@@ -64,6 +64,28 @@
         <div class="panel-header">
           <h2 id="runs-heading">Workflow Runs</h2>
         </div>
+        <form
+          id="run-filters"
+          class="run-filters"
+          aria-label="Failure explorer filters"
+        >
+          <label class="run-filter-checkbox">
+            <input type="checkbox" name="failedOnly" /> Failed runs only
+          </label>
+          <label>Reason code <input name="reasonCode" maxlength="100" /></label>
+          <label>Deployment ID <input name="deploymentId" /></label>
+          <label>Worker ID <input name="workerId" /></label>
+          <label
+            >Created from <input name="createdFrom" type="datetime-local"
+          /></label>
+          <label
+            >Created before <input name="createdBefore" type="datetime-local"
+          /></label>
+          <div class="run-filter-actions">
+            <button class="icon-btn" type="submit">Apply filters</button>
+            <button class="icon-btn" type="reset">Clear filters</button>
+          </div>
+        </form>
         <div class="table-container">
           <table class="data-table" aria-label="Workflow Runs Table">
             <thead>
@@ -82,6 +104,9 @@
             </tbody>
           </table>
         </div>
+        <button type="button" class="icon-btn" id="runs-load-more" hidden>
+          Load more runs
+        </button>
       </section>
 
       <!-- Workers List View -->

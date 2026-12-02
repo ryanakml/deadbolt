@@ -28,6 +28,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/scheduling"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/storage/migrator"
+	"github.com/Ryanakml/Deadbolt/internal/telemetry"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/webhooks"
 )
@@ -431,11 +432,26 @@ func run() error {
 		defer webhookDispatcher.Stop()
 	}
 
+	if endpoint := telemetry.Endpoint(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); endpoint != "" {
+		shutdownTelemetry, err := telemetry.Configure(ctx, endpoint)
+		if err != nil {
+			logger.Print("Telemetry exporter configuration failed")
+		} else {
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = shutdownTelemetry(shutdownCtx)
+			}()
+		}
+	}
+
 	mux := BuildMuxWithComponents(cfg, pool, healthChecker, outboxMetrics, logger, eventHub, workerEngine)
 
 	server := &http.Server{
-		Addr:         listenAddr,
-		Handler:      mux,
+		Addr: listenAddr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mux.ServeHTTP(w, r.WithContext(telemetry.Extract(r.Context(), r.Header)))
+		}),
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
