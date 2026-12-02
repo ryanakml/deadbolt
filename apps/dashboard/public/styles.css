@@ -1111,6 +1111,24 @@ body {
 }
 
 @media (max-width: 600px) {
+  .header-left,
+  .header-right,
+  .main-nav {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .header-left,
+  .header-right {
+    gap: 0.75rem;
+    max-width: 100%;
+  }
+  .session-label {
+    overflow-wrap: anywhere;
+  }
+  .run-filters label {
+    min-width: 0;
+    max-width: 100%;
+  }
   .steps-section-header {
     flex-direction: column;
     align-items: stretch;
