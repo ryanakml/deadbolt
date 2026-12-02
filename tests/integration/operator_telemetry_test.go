@@ -131,6 +131,15 @@ func TestOperatorTelemetryStack(t *testing.T) {
 		t.Fatal("worker did not claim the seeded run")
 	}
 
+	workerlessDeployment := seedRetryDeployment(t, tc, orgID, envID, "bundle-telemetry-workerless", safeManifest(1, 1000, 30000))
+	_, workerlessStep := seedExecutionRun(t, tc, orgID, envID, workerlessDeployment, "node-a")
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE run_steps SET eligible_at=clock_timestamp()-interval '6 minutes' WHERE id=$1::uuid", workerlessStep)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	grafanaURL := os.Getenv("DEADBOLT_TEST_GRAFANA_URL")
 	if grafanaURL == "" {
 		grafanaURL = "http://127.0.0.1:3001"
@@ -140,15 +149,17 @@ func TestOperatorTelemetryStack(t *testing.T) {
 		password = "admin"
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
-	check := func(source, path, want string) {
+	check := func(source, queryURL, want string) {
 		t.Helper()
 		last := ""
 		for ctx.Err() == nil {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, grafanaURL+"/api/datasources/proxy/uid/deadbolt-"+source+path, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, queryURL, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.SetBasicAuth("admin", password)
+			if source != "alertmanager" {
+				req.SetBasicAuth("admin", password)
+			}
 			if res, err := client.Do(req); err == nil {
 				body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 				res.Body.Close()
@@ -166,11 +177,13 @@ func TestOperatorTelemetryStack(t *testing.T) {
 		}
 		t.Fatalf("%s query did not return %q: %s", source, want, last)
 	}
-	check("tempo", "/api/traces/"+trace[1], "attempt.claimed")
+	grafanaProxy := grafanaURL + "/api/datasources/proxy/uid/deadbolt-"
+	check("tempo", grafanaProxy+"tempo/api/traces/"+trace[1], "attempt.claimed")
 	logQuery := url.QueryEscape(fmt.Sprintf(`{service_name="deadbolt-control-plane"} | trace_id="%s"`, trace[1]))
-	check("loki", "/loki/api/v1/query_range?query="+logQuery, "attempt.claimed")
+	check("loki", grafanaProxy+"loki/loki/api/v1/query_range?query="+logQuery, "attempt.claimed")
 	query := url.QueryEscape("deadbolt_execution_metrics_available")
-	check("prometheus", "/api/v1/query?query="+query, `"1"]`)
+	check("prometheus", grafanaProxy+"prometheus/api/v1/query?query="+query, `"1"]`)
+	check("alertmanager", "http://127.0.0.1:9093/api/v2/alerts", "DeadboltCompatibleWorkerMissing")
 }
 
 func TestTelemetryOutageDoesNotBlockRun(t *testing.T) {

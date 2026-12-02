@@ -18,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -54,7 +53,7 @@ func Configure(ctx context.Context, endpoint string) (func(context.Context) erro
 		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter, sdklog.WithMaxQueueSize(1024),
 			sdklog.WithExportMaxBatchSize(128), sdklog.WithExportTimeout(2*time.Second))))
 	otel.SetTracerProvider(traces)
-	global.SetLoggerProvider(logs)
+	otel.SetLoggerProvider(logs)
 	enabled.Store(true)
 	return func(ctx context.Context) error {
 		enabled.Store(false)
@@ -123,13 +122,13 @@ func Operation(ctx context.Context, name, runID, stepID, attemptID string, start
 	var record log.Record
 	record.SetTimestamp(time.Now())
 	record.SetSeverity(log.SeverityInfo)
-	record.SetBody(log.StringValue(name))
+	record.SetBody(attribute.StringValue(name))
 	for _, field := range []struct{ key, value string }{
 		{"run.id", runID}, {"step.id", stepID}, {"attempt.id", attemptID},
 	} {
 		if field.value != "" {
 			span.SetAttributes(attribute.String(field.key, field.value))
-			record.AddAttributes(log.String(field.key, field.value))
+			record.AddAttributes(attribute.String(field.key, field.value))
 		}
 	}
 	// Request IDs can be supplied by clients. Hash them so arbitrary header
@@ -138,9 +137,9 @@ func Operation(ctx context.Context, name, runID, stepID, attemptID string, start
 		digest := sha256.Sum256([]byte(requestID[0]))
 		requestHash := hex.EncodeToString(digest[:])
 		span.SetAttributes(attribute.String("request.id_hash", requestHash))
-		record.AddAttributes(log.String("request.id_hash", requestHash))
+		record.AddAttributes(attribute.String("request.id_hash", requestHash))
 	}
-	global.GetLoggerProvider().Logger(scope).Emit(ctx, record)
+	otel.GetLoggerProvider().Logger(scope).Emit(ctx, record)
 	return Traceparent(ctx)
 }
 

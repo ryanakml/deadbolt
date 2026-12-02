@@ -55,7 +55,17 @@ $$;
 -- +goose StatementEnd
 
 REVOKE ALL ON FUNCTION app.get_execution_metrics() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION app.get_execution_metrics() TO deadbolt_runtime, deadbolt_system;
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadbolt_runtime') THEN
+        GRANT EXECUTE ON FUNCTION app.get_execution_metrics() TO deadbolt_runtime;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'deadbolt_system') THEN
+        GRANT EXECUTE ON FUNCTION app.get_execution_metrics() TO deadbolt_system;
+    END IF;
+END $$;
+-- +goose StatementEnd
 
 -- +goose Down
 -- Local migration tests may reset their isolated databases.

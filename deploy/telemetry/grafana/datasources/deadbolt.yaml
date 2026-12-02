@@ -3,11 +3,13 @@ datasources:
   - name: Prometheus
     uid: deadbolt-prometheus
     type: prometheus
+    access: proxy
     url: http://prometheus:9090
     isDefault: true
   - name: Tempo
     uid: deadbolt-tempo
     type: tempo
+    access: proxy
     url: http://tempo:3200
     jsonData:
       tracesToLogsV2:
@@ -19,6 +21,7 @@ datasources:
   - name: Loki
     uid: deadbolt-loki
     type: loki
+    access: proxy
     url: http://loki:3100
     jsonData:
       derivedFields:

@@ -669,7 +669,10 @@ func TestFailureExplorerFilters(t *testing.T) {
 	session, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "failure-explorer")
 	reader := bootstrapTestKey(t, tc.service, orgID, envID, []string{tenant.CapRunsRead})
 
-	from := time.Now().UTC().Truncate(time.Microsecond)
+	var from time.Time
+	if err := tc.runtimePool.QueryRow(context.Background(), "SELECT clock_timestamp()").Scan(&from); err != nil {
+		t.Fatal(err)
+	}
 	const digest = "bundle-failure-explorer"
 	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, safeManifest(1, 1000, 30000))
 	var failed []string
