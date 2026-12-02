@@ -9,6 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/config-permissions.sh
 source "${SCRIPT_DIR}/lib/config-permissions.sh"
+# shellcheck source=lib/staging-webhook-key.sh
+source "${SCRIPT_DIR}/lib/staging-webhook-key.sh"
 # shellcheck source=lib/edge-smoke-rollback.sh
 source "${SCRIPT_DIR}/lib/edge-smoke-rollback.sh"
 # shellcheck source=lib/edge-smoke.sh
@@ -137,6 +139,11 @@ for var in DEADBOLT_STAGING_DOMAIN DATABASE_URL MIGRATOR_DATABASE_URL SYSTEM_DAT
     exit 1
   fi
 done
+
+if ! validate_staging_webhook_key; then
+  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters. Configure in $CONFIG_FILE or via environment."
+  exit 1
+fi
 
 # Validate database connection URL against expected username and password
 # Handles URL-encoding (e.g. %40, %21, %23) cleanly

@@ -14,6 +14,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/config-permissions.sh
 source "${SCRIPT_DIR}/lib/config-permissions.sh"
+# shellcheck source=lib/staging-webhook-key.sh
+source "${SCRIPT_DIR}/lib/staging-webhook-key.sh"
 
 DRY_RUN="${DRY_RUN:-false}"
 COMPOSE_FILE="deploy/compose/docker-compose.staging.yml"
@@ -138,8 +140,8 @@ if [[ ! "${DEADBOLT_IMAGE:-}" =~ ^.+@sha256:[a-f0-9]{64}$ ]]; then
   exit 1
 fi
 
-if [[ -z "${DEADBOLT_WEBHOOK_ENCRYPTION_KEY:-}" ]]; then
-  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY is required in $CONFIG_FILE or via environment."
+if ! validate_staging_webhook_key; then
+  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters. Configure in $CONFIG_FILE or via environment."
   exit 1
 fi
 

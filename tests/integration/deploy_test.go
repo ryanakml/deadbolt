@@ -680,6 +680,57 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 	}
 }
 
+func TestStagingWebhookKeyFormatPreflight(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "staging.env")
+	if err := os.WriteFile(config, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fixtureEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"DEADBOLT_CONFIG_FILE=" + config,
+		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
+		"DATABASE_URL=postgres://deadbolt_runtime:runtime@localhost:5432/mock",
+		"MIGRATOR_DATABASE_URL=postgres://deadbolt_migrator:migrator@localhost:5432/mock",
+		"SYSTEM_DATABASE_URL=postgres://deadbolt_system:system@localhost:5432/mock",
+		"DEADBOLT_DB_ADMIN_PASSWORD=admin",
+		"DEADBOLT_MIGRATOR_PASSWORD=migrator",
+		"DEADBOLT_RUNTIME_PASSWORD=runtime",
+		"DEADBOLT_SYSTEM_PASSWORD=system",
+		"DEADBOLT_OIDC_ISSUER=https://mock-issuer.example",
+		"DEADBOLT_OIDC_CLIENT_ID=mock-client",
+		"DEADBOLT_OIDC_CLIENT_SECRET=mock-secret",
+		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli",
+		"DEADBOLT_STORAGE_S3_BUCKET=mock-bucket",
+		"DEADBOLT_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:" + strings.Repeat("1", 64),
+		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:" + strings.Repeat("2", 64),
+	}
+
+	for _, name := range []string{"deploy-staging", "bootstrap-staging-cluster", "rollback-staging"} {
+		t.Run(name, func(t *testing.T) {
+			for _, invalid := range []string{strings.Repeat("A", 63), strings.Repeat("z", 64), strings.Repeat("é", 32)} {
+				cmd := exec.Command("/bin/bash", "../../scripts/"+name+".sh")
+				cmd.Env = append(fixtureEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+invalid)
+				out, err := cmd.CombinedOutput()
+				if err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters") {
+					t.Fatalf("expected malformed key to fail in preflight: %v\n%s", err, out)
+				}
+				if strings.Contains(string(out), invalid) {
+					t.Fatal("preflight leaked the supplied key")
+				}
+			}
+		})
+	}
+
+	for _, valid := range []string{strings.Repeat("z", 32), strings.Repeat("é", 16), strings.Repeat("Af", 32)} {
+		cmd := exec.Command("/bin/bash", "-c", "source ../../scripts/lib/staging-webhook-key.sh; validate_staging_webhook_key")
+		cmd.Env = []string{"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + valid}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("expected valid key format to pass: %v\n%s", err, out)
+		}
+	}
+}
+
 // TestContainerLocalAuthBoundary verifies that ContainerLocal configuration
 // allows 0.0.0.0 binding in local workstation mode, but is strictly rejected in hosted mode.
 func TestContainerLocalAuthBoundary(t *testing.T) {
