@@ -428,7 +428,13 @@ fi
 
 if [[ -n "$TARGET_TIME" ]]; then
   log "Target recovery time set to: $TARGET_TIME"
-  echo "recovery_target_time = '${TARGET_TIME}'" >> "$RECOVERY_CONF"
+  # PostgreSQL's recovery target GUC expects its timestamp spelling. Keep
+  # the selected microseconds when accepting an RFC3339 UTC timestamp.
+  postgres_target="$TARGET_TIME"
+  if [[ "$TARGET_TIME" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?)Z$ ]]; then
+    postgres_target="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} UTC"
+  fi
+  echo "recovery_target_time = '${postgres_target}'" >> "$RECOVERY_CONF"
 fi
 
 log "PostgreSQL recovery configuration generated successfully."
@@ -511,6 +517,14 @@ if [[ "$MODE" == "drill" ]]; then
       err "RECOVERY DRILL FAILED: Verification record (id=2) from replayed WAL was not found in recovered database!"
       docker logs "$DRILL_CONTAINER_NAME" | tail -n 50 || true
       exit 1
+    fi
+    if [[ -n "$TARGET_TIME" ]]; then
+      POST_TARGET_COUNT=$(docker exec "$DRILL_CONTAINER_NAME" psql -U deadbolt_admin -d deadbolt_staging -t -A -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM drill_verification WHERE id = 3;")
+      if [[ "$POST_TARGET_COUNT" != "0" ]]; then
+        err "RECOVERY DRILL FAILED: The selected recovery target included a post-target verification record."
+        exit 1
+      fi
+      log "Verified physical recovery target excluded post-target fixture records."
     fi
   fi
 

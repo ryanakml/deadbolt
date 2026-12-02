@@ -212,6 +212,25 @@ If candidate health checks fail or post-deployment smoke tests detect an anomaly
 - **Preserves Persistent Volumes**: `deadbolt_staging_postgres_data` is untouched.
 - **FlowDesk Isolation**: FlowDesk containers, networks, volumes, and routes remain completely untouched.
 
+### Active-run migration drill
+
+Run the previous and candidate control-plane binaries against an isolated
+Docker PostgreSQL database. The local regression starts a worker attempt
+before applying forward migrations, confirms the candidate returns HTTP 503 on
+the old schema, and checks that the known-good binary remains ready. After
+migration the candidate becomes ready. Restart the previous binary and verify
+that it can complete the original attempt with its original ownership epoch and
+deployment pin while the expanded schema remains current.
+
+```sh
+go test -v ./tests/integration -run '^Test(ActiveRunMigrationAndReadinessRollback|MigrationAdvisoryLockBlocking)$' -count=1
+```
+
+For hosted acceptance, record both candidate and known-good image digests,
+their `/version` responses, the candidate readiness failure, the selected
+edge slot before and after rollback, and the expanded schema version. Use an
+isolated or disposable staging run for the old-lease fixture.
+
 ---
 
 ## 6. Retention Policy

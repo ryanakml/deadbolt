@@ -23,6 +23,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/scheduling"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
+	"github.com/Ryanakml/Deadbolt/tests/fixtures/externaleffect"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -2469,8 +2470,7 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	// 3. Live isolated restore drill if Docker daemon is available
 	dockerErr := exec.Command("docker", "info").Run()
 	if dockerErr != nil {
-		t.Logf("Docker daemon is not accessible on test runner (%v); live container drill validated via contracts and dry run", dockerErr)
-		return
+		t.Skipf("physical recovery drill requires Docker: %v", dockerErr)
 	}
 
 	t.Log("Docker daemon is available: executing live container recovery drill...")
@@ -2483,8 +2483,7 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	}
 	_ = os.Chmod(filepath.Join(archiveDir, "basebackups"), 0777)
 
-	sourceContainer := "deadbolt-test-drill-source"
-	_ = exec.Command("docker", "rm", "-f", sourceContainer).Run()
+	sourceContainer := fmt.Sprintf("deadbolt-test-drill-source-%d", time.Now().UnixNano())
 
 	// Spin up source postgres container to produce base backup + WAL
 
@@ -2548,6 +2547,44 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 		t.Fatalf("failed to insert wal record: %v, %s", err, string(out))
 	}
 
+	readDatabaseTime := func() time.Time {
+		t.Helper()
+		raw := commandOutput(t, "", "docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-t", "-A", "-c",
+			`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`)
+		value, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	recoveryPoint := readDatabaseTime()
+	ledgerDir := t.TempDir()
+	provider, err := externaleffect.NewFixture(ledgerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	effectResponse, err := client.Post(provider.URL()+"/v1/effects/execute", "application/json",
+		strings.NewReader(`{"idempotencyKey":"physical-restore-effect","action":"CHARGE_CUSTOMER","payload":{"amount":5000}}`))
+	if err != nil {
+		provider.Close()
+		t.Fatal(err)
+	}
+	var effect externaleffect.Record
+	decodeErr := json.NewDecoder(effectResponse.Body).Decode(&effect)
+	effectResponse.Body.Close()
+	provider.Close()
+	if effectResponse.StatusCode != http.StatusOK || decodeErr != nil || effect.Duplicate {
+		t.Fatalf("apply independent effect after the restore point: HTTP %d duplicate=%t err=%v",
+			effectResponse.StatusCode, effect.Duplicate, decodeErr)
+	}
+	commandOutput(t, "", "docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-v", "ON_ERROR_STOP=1", "-c",
+		"INSERT INTO drill_verification VALUES (3, 'post_recovery_effect_ack')")
+	incidentAt := readDatabaseTime()
+	if !incidentAt.After(recoveryPoint) {
+		t.Fatalf("incident time must follow recovery point: %s <= %s", incidentAt, recoveryPoint)
+	}
+
 	// Switch WAL so the WAL segment containing the committed insert is archived
 	switchedOut, err := exec.Command("docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-t", "-A", "-c", "SELECT pg_walfile_name(pg_switch_wal());").CombinedOutput()
 	if err != nil {
@@ -2579,14 +2616,16 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	}
 
 	// Execute restore-staging-db.sh in default --drill mode (DEADBOLT_POSTGRES_IMAGE resolved standalone from release state)
-	drillCmd := exec.Command("/bin/bash", scriptPath, "--drill")
+	drillCmd := exec.Command("/bin/bash", scriptPath, "--drill", "--target-time", recoveryPoint.Format(time.RFC3339Nano))
 	drillCmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"RELEASE_DIR=" + drillReleaseDir,
 		"DEADBOLT_WAL_ARCHIVE_DIR=" + archiveDir,
 		"DEADBOLT_DB_ADMIN_PASSWORD=testpass",
 	}
+	restoreStarted := time.Now()
 	drillOut, drillErr := drillCmd.CombinedOutput()
+	restoreElapsed := time.Since(restoreStarted)
 	if drillErr != nil {
 		t.Fatalf("isolated restore drill failed: %v\nOutput: %s", drillErr, string(drillOut))
 	}
@@ -2596,7 +2635,28 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	if !strings.Contains(string(drillOut), "Verified WAL replayed record") {
 		t.Fatalf("expected replayed WAL verification, got: %s", string(drillOut))
 	}
-	t.Log("Live container restore drill passed: WAL archives successfully replayed to consistent primary state.")
+	if !strings.Contains(string(drillOut), "Verified physical recovery target excluded post-target fixture records") {
+		t.Fatalf("expected evidence of the physical recovery boundary, got: %s", drillOut)
+	}
+	reopened, err := externaleffect.NewFixture(ledgerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	ledgerResponse, err := client.Get(reopened.URL() + "/v1/effects/ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledgerResponse.Body.Close()
+	var ledger []externaleffect.Record
+	if err := json.NewDecoder(ledgerResponse.Body).Decode(&ledger); err != nil || ledgerResponse.StatusCode != http.StatusOK ||
+		len(ledger) != 1 || ledger[0].IdempotencyKey != effect.IdempotencyKey ||
+		!ledger[0].ExecutedAt.Equal(effect.ExecutedAt) {
+		t.Fatalf("independent provider ledger did not retain the original effect: HTTP %d count=%d err=%v",
+			ledgerResponse.StatusCode, len(ledger), err)
+	}
+	t.Logf("Local physical restore window=%s, isolated restore elapsed=%s; independent provider effect still present",
+		incidentAt.Sub(recoveryPoint), restoreElapsed)
 }
 
 // TestDeployToRollbackPostgresImageProvenance verifies Finding 1 from Follow-up Audit #5:
