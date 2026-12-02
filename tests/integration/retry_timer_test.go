@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/execution"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 )
 
@@ -657,4 +660,80 @@ func TestMalformedRecoveryPolicyCannotRetry(t *testing.T) {
 			t.Fatalf("%s: no timer and no second attempt allowed, got timers=%d attempts=%d", c.name, pendingTimers, attempts)
 		}
 	}
+}
+
+func TestFailureExplorerFilters(t *testing.T) {
+	tc, server, orgID, envID, _ := setupWorkerIntegrationTest(t)
+	defer tc.cleanup()
+	defer server.Close()
+	session, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "failure-explorer")
+	reader := bootstrapTestKey(t, tc.service, orgID, envID, []string{tenant.CapRunsRead})
+
+	from := time.Now().UTC().Truncate(time.Microsecond)
+	const digest = "bundle-failure-explorer"
+	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, safeManifest(1, 1000, 30000))
+	var failed []string
+	for i := range 2 {
+		runID, _ := seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+		assignment := claimExecution(t, server, session, digest, fmt.Sprintf("failure-explorer-%d", i))
+		startNode(t, server, session, assignment.AttemptID, assignment.OwnershipEpoch)
+		completeWithError(t, server, session, assignment, "PROVIDER_FAILURE", false, "NOT_APPLIED", "")
+		failed = append(failed, runID)
+	}
+	// This run has the same deployment and falls in the same time window,
+	// but it has not failed and has no associated worker attempt.
+	seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+
+	filters := url.Values{
+		"environment": {envID}, "failedOnly": {"true"}, "reasonCode": {"PROVIDER_FAILURE"},
+		"deploymentId": {deploymentID}, "workerId": {session.WorkerID},
+		"createdFrom": {from.Format(time.RFC3339Nano)}, "limit": {"1"},
+	}
+	get := func(wantStatus int) execution.RunListResponseDTO {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, server.URL+"/v1/runs?"+filters.Encode(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+reader.PlaintextKey)
+		req.Header.Set("X-Organization-ID", orgID)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != wantStatus {
+			t.Fatalf("expected HTTP %d, got %d", wantStatus, res.StatusCode)
+		}
+		var page execution.RunListResponseDTO
+		if wantStatus == http.StatusOK {
+			if err := json.NewDecoder(res.Body).Decode(&page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return page
+	}
+	first := get(http.StatusOK)
+	if len(first.Items) != 1 || first.Items[0].ID != failed[1] || first.NextCursor == nil {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	filters.Set("cursor", *first.NextCursor)
+	second := get(http.StatusOK)
+	if len(second.Items) != 1 || second.Items[0].ID != failed[0] || second.NextCursor != nil {
+		t.Fatalf("unexpected second page: %+v", second)
+	}
+	filters.Del("cursor")
+	filters.Set("workerId", "00000000-0000-4000-8000-000000000001")
+	if page := get(http.StatusOK); len(page.Items) != 0 {
+		t.Fatalf("unrelated worker matched runs: %+v", page)
+	}
+	filters.Set("workerId", session.WorkerID)
+	filters.Set("createdBefore", from.Format(time.RFC3339Nano))
+	get(http.StatusBadRequest)
+	filters.Del("createdFrom")
+	if page := get(http.StatusOK); len(page.Items) != 0 {
+		t.Fatalf("runs outside the time window matched: %+v", page)
+	}
+	filters.Set("workerId", "invalid")
+	get(http.StatusBadRequest)
 }

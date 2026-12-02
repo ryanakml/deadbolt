@@ -13,6 +13,7 @@ type TaskInput struct {
 	TaskName    string            `json:"taskName"`
 	Entrypoint  string            `json:"entrypoint,omitempty"`
 	Input       any               `json:"input"`
+	Traceparent string            `json:"traceparent,omitempty"`
 	TimeoutMs   int64             `json:"timeoutMs,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Bundle      *BundleSpec       `json:"bundle,omitempty"`

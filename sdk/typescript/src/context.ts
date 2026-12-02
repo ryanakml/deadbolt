@@ -7,6 +7,7 @@ export interface TaskLogger {
 
 export interface TaskContext {
   readonly stepId: string;
+  readonly traceparent?: string;
   readonly attemptId: string;
   readonly operationId: string;
   readonly signal: AbortSignal;
@@ -17,6 +18,7 @@ export interface TaskContext {
 
 export interface CreateTaskContextOptions {
   stepId: string;
+  traceparent?: string;
   attemptId: string;
   operationId: string;
   signal?: AbortSignal;
@@ -120,6 +122,7 @@ export function createTaskContext(
 
   return {
     stepId,
+    traceparent: options.traceparent,
     attemptId,
     operationId,
     signal,

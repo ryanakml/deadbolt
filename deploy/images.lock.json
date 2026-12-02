@@ -31,6 +31,22 @@
     "image": "docker.io/prom/prometheus:v2.54.1@sha256:f6639335d34a77d9d9db382b92eeb7fc00934be8eae81dbc03b31cfe90411a94",
     "platforms": ["linux/amd64", "linux/arm64"]
   },
+  "tempo": {
+    "image": "docker.io/grafana/tempo:3.1.0@sha256:3076b8dcdfb32fd6bc5ccef85e7b7313e6199b9cb84366257fc17ecb696db5fd",
+    "platforms": ["linux/amd64", "linux/arm64"]
+  },
+  "loki": {
+    "image": "docker.io/grafana/loki:3.7.1@sha256:73e905b51a7f917f7a1075e4be68759df30226e03dcb3cd2213b989cc0dc8eb4",
+    "platforms": ["linux/amd64", "linux/arm64"]
+  },
+  "grafana": {
+    "image": "docker.io/grafana/grafana:12.4.0@sha256:b0ae311af06228bcfd4a620504b653db80f5b91e94dc3dc2a5b7dab202bcde20",
+    "platforms": ["linux/amd64", "linux/arm64"]
+  },
+  "alertmanager": {
+    "image": "docker.io/prom/alertmanager:v0.32.1@sha256:51a825c2a40acc3e338fdd00d622e01ec090f72be2b3ea46be0839cd47a4d286",
+    "platforms": ["linux/amd64", "linux/arm64"]
+  },
   "toxiproxy": {
     "image": "ghcr.io/shopify/toxiproxy:2.9.0@sha256:b44c283298cea49e2defaba1b3028783798346f2a926684e3a345fd8441af3b8",
     "platforms": ["linux/amd64", "linux/arm64"]

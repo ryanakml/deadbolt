@@ -902,6 +902,40 @@ paths:
             minimum: 1
             maximum: 100
             default: 25
+        - name: failedOnly
+          in: query
+          description: Limit results to failed runs.
+          schema:
+            type: boolean
+        - name: reasonCode
+          in: query
+          description: Exact run reason code.
+          schema:
+            type: string
+            maxLength: 100
+        - name: deploymentId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: workerId
+          in: query
+          description: Worker that owned at least one attempt in this run.
+          schema:
+            type: string
+            format: uuid
+        - name: createdFrom
+          in: query
+          description: Inclusive creation timestamp.
+          schema:
+            type: string
+            format: date-time
+        - name: createdBefore
+          in: query
+          description: Exclusive creation timestamp.
+          schema:
+            type: string
+            format: date-time
       x-required-capability: runs:read
       x-implemented: true
       responses:

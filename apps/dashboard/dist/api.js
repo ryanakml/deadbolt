@@ -111,10 +111,11 @@ export class DashboardApiClient {
         }
         return res.json();
     }
-    async listRuns(environment, cursor, limit = 25) {
+    async listRuns(environment, cursor, limit = 25, filters) {
         // environment MUST be the canonical environment UUID. Bare names that
         // exist in several projects are ambiguous and rejected server-side.
-        const params = new URLSearchParams({ environment });
+        const params = new URLSearchParams(filters);
+        params.set("environment", environment);
         if (cursor)
             params.set("cursor", cursor);
         if (limit)

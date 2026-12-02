@@ -414,7 +414,7 @@ func (s *Service) PollAssignments(ctx context.Context, sessionCtx *WorkerSession
 	if workerStatus != "ACTIVE" {
 		return &PollResponseDTO{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, Assignments: []AssignmentDTO{}}, nil
 	}
-	if err := s.advertiseDeployments(ctx, sessionCtx, req.DeploymentDigests); err != nil {
+	if err := s.advertiseDeployments(ctx, sessionCtx, req.DeploymentDigests, req.AvailableSlots); err != nil {
 		return nil, err
 	}
 	if s.deployments != nil {
@@ -446,11 +446,15 @@ func (s *Service) PollAssignments(ctx context.Context, sessionCtx *WorkerSession
 	}
 }
 
-func (s *Service) advertiseDeployments(ctx context.Context, sessionCtx *WorkerSessionContext, digests []string) error {
+func (s *Service) advertiseDeployments(ctx context.Context, sessionCtx *WorkerSessionContext, digests []string, slots int) error {
 	return s.pool.WithTenantTx(ctx, sessionCtx.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE workers SET last_seen_at = clock_timestamp()
 			WHERE id=$1::uuid AND organization_id=$2::uuid`, sessionCtx.WorkerID, sessionCtx.OrganizationID); err != nil {
 			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE worker_sessions SET last_poll_at = clock_timestamp(), advertised_slots = $3
+			WHERE id=$1::uuid AND organization_id=$2::uuid`, sessionCtx.SessionID, sessionCtx.OrganizationID, min(max(0, slots), limits.ConcurrentAttempts)); err != nil {
+			return fmt.Errorf("record worker poll availability: %w", err)
 		}
 		// A poll's DeploymentDigests is the session's CURRENT advertised bundle
 		// set, not an append-only history. Replace persisted compatibility

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel/propagation"
 )
 
 var (
@@ -362,7 +364,8 @@ func (a *Agent) pollLoop(ctx context.Context) error {
 func (a *Agent) executeAssignment(parentCtx context.Context, assignment AssignmentDTO) {
 	defer func() { <-a.slotsChan }()
 
-	attCtx, cancel := context.WithCancel(parentCtx)
+	carrier := propagation.MapCarrier{"traceparent": assignment.TraceContext.Traceparent}
+	attCtx, cancel := context.WithCancel(propagation.TraceContext{}.Extract(parentCtx, carrier))
 	defer cancel()
 
 	active := &activeAttempt{
@@ -442,6 +445,7 @@ func (a *Agent) executeAssignment(parentCtx context.Context, assignment Assignme
 		Entrypoint:  assignment.TaskEntrypoint,
 		Input:       assignment.Input,
 		TimeoutMs:   assignment.AttemptTimeoutMs,
+		Traceparent: traceparent(attCtx),
 		Bundle:      bundleSpec,
 		Env:         secretEnv,
 	}
@@ -861,6 +865,12 @@ func (a *Agent) Drain(ctx context.Context) {
 	}
 }
 
+func traceparent(ctx context.Context) string {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	return carrier.Get("traceparent")
+}
+
 // Low-level HTTP request helpers
 
 func (a *Agent) postJSON(ctx context.Context, path string, reqBody any, resBody any, authenticated bool) error {
@@ -875,6 +885,7 @@ func (a *Agent) postJSON(ctx context.Context, path string, reqBody any, resBody 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
 	if authenticated && a.sessionTok != "" {
 		req.Header.Set("Authorization", "Bearer "+a.sessionTok)
 	}

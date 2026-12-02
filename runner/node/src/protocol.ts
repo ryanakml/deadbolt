@@ -13,6 +13,7 @@ export interface TaskInput {
   entrypoint?: string;
   input: unknown;
   timeoutMs?: number;
+  traceparent?: string;
   env?: Record<string, string>;
 }
 
@@ -49,6 +50,7 @@ export interface TaskArtifactsClient {
 
 export interface TaskContext {
   readonly stepId: string;
+  readonly traceparent?: string;
   readonly attemptId: string;
   readonly operationId: string;
   readonly signal: AbortSignal;

@@ -8,6 +8,11 @@ volumes:
   deadbolt_postgres_data:
   deadbolt_nats_data:
   deadbolt_minio_data:
+  deadbolt_prometheus_data:
+  deadbolt_tempo_data:
+  deadbolt_loki_data:
+  deadbolt_grafana_data:
+  deadbolt_alertmanager_data:
 
 services:
   postgres:
@@ -88,6 +93,7 @@ services:
       DATABASE_URL: postgres://deadbolt_system:localdevpassword@postgres:5432/deadbolt?sslmode=disable
       MIGRATOR_DATABASE_URL: postgres://deadbolt_system:localdevpassword@postgres:5432/deadbolt?sslmode=disable
       NATS_URL: nats://nats:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       DEADBOLT_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8080,http://127.0.0.1:8080"
       DEADBOLT_ARTIFACTS_S3_ENDPOINT: "minio:9000"
       DEADBOLT_ARTIFACTS_S3_BUCKET: "deadbolt-artifacts"
@@ -120,8 +126,13 @@ services:
     restart: unless-stopped
     networks:
       - deadbolt_network
+    command: ["--config=/etc/otelcol-contrib/deadbolt.yaml"]
+    environment:
+      DEADBOLT_METRICS_TARGET: ${DEADBOLT_METRICS_TARGET:-control-plane:8080}
+    volumes:
+      - ../telemetry/collector.yaml:/etc/otelcol-contrib/deadbolt.yaml:ro
+    mem_limit: 256m
     ports:
-      - "127.0.0.1:4317:4317" # OTLP gRPC
       - "127.0.0.1:4318:4318" # OTLP HTTP
 
   prometheus:
@@ -131,8 +142,64 @@ services:
     restart: unless-stopped
     networks:
       - deadbolt_network
+    command:
+      [
+        "--config.file=/etc/prometheus/deadbolt.yaml",
+        "--storage.tsdb.path=/prometheus",
+        "--storage.tsdb.retention.time=7d",
+      ]
+    volumes:
+      - ../telemetry/prometheus.yaml:/etc/prometheus/deadbolt.yaml:ro
+      - ../telemetry/deadbolt-alerts.yaml:/etc/prometheus/deadbolt-alerts.yaml:ro
+      - deadbolt_prometheus_data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"
+
+  tempo:
+    image: grafana/tempo:3.1.0@sha256:3076b8dcdfb32fd6bc5ccef85e7b7313e6199b9cb84366257fc17ecb696db5fd
+    profiles: ["telemetry"]
+    networks: [deadbolt_network]
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ../telemetry/tempo.yaml:/etc/tempo.yaml:ro
+      - deadbolt_tempo_data:/var/tempo
+
+  loki:
+    image: grafana/loki:3.7.1@sha256:73e905b51a7f917f7a1075e4be68759df30226e03dcb3cd2213b989cc0dc8eb4
+    profiles: ["telemetry"]
+    networks: [deadbolt_network]
+    command: ["-config.file=/etc/loki/deadbolt.yaml"]
+    volumes:
+      - ../telemetry/loki.yaml:/etc/loki/deadbolt.yaml:ro
+      - deadbolt_loki_data:/loki
+
+  alertmanager:
+    image: prom/alertmanager:v0.32.1@sha256:51a825c2a40acc3e338fdd00d622e01ec090f72be2b3ea46be0839cd47a4d286
+    profiles: ["telemetry"]
+    networks: [deadbolt_network]
+    command:
+      [
+        "--config.file=/etc/alertmanager/deadbolt.yaml",
+        "--storage.path=/alertmanager",
+      ]
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ${DEADBOLT_ALERTMANAGER_CONFIG:-../telemetry/alertmanager.yaml}:/etc/alertmanager/deadbolt.yaml:ro
+      - deadbolt_alertmanager_data:/alertmanager
+
+  grafana:
+    image: grafana/grafana:12.4.0@sha256:b0ae311af06228bcfd4a620504b653db80f5b91e94dc3dc2a5b7dab202bcde20
+    profiles: ["telemetry"]
+    networks: [deadbolt_network]
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${DEADBOLT_GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ../telemetry/grafana:/etc/grafana/provisioning:ro
+      - deadbolt_grafana_data:/var/lib/grafana
 
   # Fault Injection Profile Services (Blueprint §25 / §26)
   toxiproxy:

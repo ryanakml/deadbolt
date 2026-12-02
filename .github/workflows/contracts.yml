@@ -192,6 +192,51 @@ jobs:
           # Explicit clean teardown
           docker compose $COMPOSE_SMOKE --profile core down -v
 
+  operator-telemetry-smoke:
+    name: Operator telemetry query and alert routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      DEADBOLT_TEST_OTLP_URL: http://127.0.0.1:4318
+      DEADBOLT_TEST_METRICS_LISTEN: 0.0.0.0:18082
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: 1.27.4
+          cache: true
+      - name: Start the pinned telemetry services
+        run: |
+          gateway=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          DEADBOLT_METRICS_TARGET="$gateway:18082" docker compose -f deploy/compose/docker-compose.yml --profile telemetry up -d
+      - name: Query committed attempt telemetry and route a backup alert
+        run: |
+          set -o pipefail
+          go test -v ./tests/integration -run '^TestOperatorTelemetryStack$' -count=1 | tee /tmp/operator-telemetry-test.log
+          grep -q '^--- PASS: TestOperatorTelemetryStack ' /tmp/operator-telemetry-test.log
+          if env -u DEADBOLT_STORAGE_S3_BUCKET -u DEADBOLT_WAL_ARCHIVE_DIR DEADBOLT_ALERTMANAGER_URL=http://127.0.0.1:9093 ./scripts/check-backup-readiness.sh; then
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:9093/api/v2/alerts | jq -e 'any(.[]; .labels.alertname == "DeadboltBackupValidationFailed" and .labels.check == "readiness")'
+      - name: Collect telemetry service logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose/docker-compose.yml --profile telemetry logs --tail=100
+
   go-unit-and-spike-tests:
     name: Go unit and spike tests
     runs-on: ubuntu-24.04

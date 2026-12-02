@@ -40,6 +40,10 @@ RECOVERY_POINT="${RECOVERY_POINT:-}"
 RPO_GAP_IDS="${RPO_GAP_IDS:-}"
 OPERATOR_NOTES="${OPERATOR_NOTES:-}"
 
+# shellcheck source=report-backup-validation.sh
+source "${SCRIPT_DIR}/report-backup-validation.sh"
+trap 'restore_status=$?; report_backup_validation restore "$restore_status" || err "Restore alert delivery failed"' EXIT
+
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -344,7 +348,7 @@ cleanup() {
     }
   fi
 }
-trap cleanup EXIT
+trap 'restore_status=$?; report_backup_validation restore "$restore_status" || err "Restore alert delivery failed"; cleanup' EXIT
 
 # 2. Identify and fetch latest physical base backup
 log "Locating latest physical base backup (mode=$MODE)..."

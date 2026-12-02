@@ -1,0 +1,10 @@
+route:
+  receiver: operator
+  group_by: [alertname]
+  group_wait: 0s
+  group_interval: 1m
+  repeat_interval: 1h
+receivers:
+  # Local alerts are visible in the Alertmanager UI. Hosted operators mount
+  # an override with a verified receiver before the staging acceptance drill.
+  - name: operator

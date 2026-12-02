@@ -210,9 +210,28 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	_ = m.UpdateDatabaseGauges(ctx)
+	outboxValid := m.UpdateDatabaseGauges(ctx) == nil
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(m.FormatPrometheus()))
+
+	if m.pool == nil {
+		return
+	}
+	var idle, workerless, hold, lease float64
+	executionValid := m.pool.QueryRow(ctx, "SELECT * FROM app.get_execution_metrics()").Scan(&idle, &workerless, &hold, &lease) == nil
+	_, _ = fmt.Fprintf(w, "deadbolt_outbox_metrics_available %d\ndeadbolt_execution_metrics_available %d\n",
+		available(outboxValid), available(executionValid))
+	if executionValid {
+		_, _ = fmt.Fprintf(w, "deadbolt_ready_with_idle_worker_age_seconds %f\ndeadbolt_ready_without_worker_age_seconds %f\ndeadbolt_reconciliation_hold_age_seconds %f\ndeadbolt_expired_lease_age_seconds %f\n",
+			idle, workerless, hold, lease)
+	}
+}
+
+func available(valid bool) int {
+	if valid {
+		return 1
+	}
+	return 0
 }

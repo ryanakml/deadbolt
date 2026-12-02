@@ -174,6 +174,7 @@ render_snippet() {
 # Deadbolt Control Plane Staging Route Snippet (Issue #5)
 # Managed active upstream: ${TARGET_UPSTREAM} (slot: ${TARGET_SLOT})
 ${domain} {
+    respond /metrics 404
     reverse_proxy ${TARGET_UPSTREAM} {
         header_up Host {host}
         header_up X-Real-IP {remote_host}

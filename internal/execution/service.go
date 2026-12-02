@@ -12,6 +12,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
 	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/telemetry"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 	"github.com/jackc/pgx/v5"
@@ -145,6 +146,7 @@ func (s *Service) CreateRun(
 	input any,
 	audit *tenant.AuditContext,
 ) (*RunDTO, bool, error) {
+	started := time.Now()
 	if audit == nil {
 		return nil, false, tenant.ErrAuditRequired
 	}
@@ -195,6 +197,9 @@ func (s *Service) CreateRun(
 
 	if err != nil {
 		return nil, false, err
+	}
+	if !isReplay {
+		telemetry.Operation(ctx, "run.accepted", resultRun.ID, "", "", started, tenant.RequestIDFromContext(ctx))
 	}
 	if s.afterCreateCommit != nil {
 		if err := s.afterCreateCommit(); err != nil {
@@ -589,6 +594,19 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 }
 
 func (s *Service) ListRuns(ctx context.Context, orgID, envParam string, cursor *string, limit int) (*RunListResponseDTO, error) {
+	return s.ListRunsFiltered(ctx, orgID, envParam, cursor, limit, RunFilters{})
+}
+
+type RunFilters struct {
+	FailedOnly    bool
+	ReasonCode    string
+	DeploymentID  *string
+	WorkerID      *string
+	CreatedFrom   *time.Time
+	CreatedBefore *time.Time
+}
+
+func (s *Service) ListRunsFiltered(ctx context.Context, orgID, envParam string, cursor *string, limit int, filters RunFilters) (*RunListResponseDTO, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
@@ -604,38 +622,39 @@ func (s *Service) ListRuns(ctx context.Context, orgID, envParam string, cursor *
 	var nextCursor *string
 
 	err = s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		var rows pgx.Rows
-		var qErr error
+		var before *time.Time
+		var beforeID *string
 		if cursor != nil && *cursor != "" {
 			cursorTime, cursorID, err := decodeCursor(*cursor)
 			if err != nil {
 				return ErrInvalidCursor
 			}
-			query := `
-				SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
-					r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
-					r.created_at, r.deadline_at
-				FROM runs r
-				JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
-				WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
-					AND (r.created_at < $3 OR (r.created_at = $3 AND r.id < $4::uuid))
-				ORDER BY r.created_at DESC, r.id DESC
-				LIMIT $5
-			`
-			rows, qErr = tx.Query(ctx, query, orgID, env.ID, cursorTime, cursorID, limit+1)
-		} else {
-			query := `
-				SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
-					r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
-					r.created_at, r.deadline_at
-				FROM runs r
-				JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
-				WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
-				ORDER BY r.created_at DESC, r.id DESC
-				LIMIT $3
-			`
-			rows, qErr = tx.Query(ctx, query, orgID, env.ID, limit+1)
+			before, beforeID = &cursorTime, &cursorID
 		}
+		rows, qErr := tx.Query(ctx, `
+			SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
+				r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
+				r.created_at, r.deadline_at
+			FROM runs r
+			JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
+			WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
+			  AND (NOT $3::boolean OR r.status = 'FAILED')
+			  AND ($4::text = '' OR r.reason_code = $4)
+			  AND ($5::uuid IS NULL OR r.deployment_id = $5)
+			  AND ($7::timestamptz IS NULL OR r.created_at >= $7)
+			  AND ($8::timestamptz IS NULL OR r.created_at < $8)
+			  AND ($9::timestamptz IS NULL OR (r.created_at, r.id) < ($9, $10::uuid))
+			  AND ($6::uuid IS NULL OR EXISTS (
+				SELECT 1 FROM run_steps rs
+				JOIN task_attempts a ON a.organization_id=rs.organization_id AND a.step_id=rs.id
+				JOIN worker_sessions ws ON ws.organization_id=a.organization_id AND ws.id=a.session_id
+				WHERE rs.organization_id=r.organization_id AND rs.run_id=r.id
+				  AND ws.environment_id=r.environment_id AND ws.worker_id=$6
+			  ))
+			ORDER BY r.created_at DESC, r.id DESC
+			LIMIT $11
+		`, orgID, env.ID, filters.FailedOnly, filters.ReasonCode, filters.DeploymentID, filters.WorkerID,
+			filters.CreatedFrom, filters.CreatedBefore, before, beforeID, limit+1)
 		if qErr != nil {
 			return fmt.Errorf("query runs: %w", qErr)
 		}
