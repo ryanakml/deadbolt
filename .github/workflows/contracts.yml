@@ -223,7 +223,13 @@ jobs:
       - name: Start the pinned telemetry services
         run: |
           gateway=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
-          DEADBOLT_METRICS_TARGET="$gateway:18082" docker compose -f deploy/compose/docker-compose.yml --profile telemetry up -d
+          webhook_url_file=$(mktemp)
+          printf 'http://%s:18082/notifications\n' "$gateway" > "$webhook_url_file"
+          chmod 644 "$webhook_url_file"
+          DEADBOLT_OPERATOR_WEBHOOK_URL_FILE="$webhook_url_file" \
+            DEADBOLT_ALERTMANAGER_CONFIG=../telemetry/alertmanager-webhook.yaml \
+            DEADBOLT_METRICS_TARGET="$gateway:18082" \
+            docker compose -f deploy/compose/docker-compose.yml --profile telemetry up -d
       - name: Query committed attempt telemetry and route a backup alert
         run: |
           set -o pipefail

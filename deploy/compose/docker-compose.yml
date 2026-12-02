@@ -186,6 +186,7 @@ services:
       - "127.0.0.1:9093:9093"
     volumes:
       - ${DEADBOLT_ALERTMANAGER_CONFIG:-../telemetry/alertmanager.yaml}:/etc/alertmanager/deadbolt.yaml:ro
+      - ${DEADBOLT_OPERATOR_WEBHOOK_URL_FILE:-../telemetry/alertmanager.yaml}:/etc/alertmanager/operator-webhook-url:ro
       - deadbolt_alertmanager_data:/alertmanager
 
   grafana:

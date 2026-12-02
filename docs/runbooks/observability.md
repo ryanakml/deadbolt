@@ -23,8 +23,12 @@ Grafana is available on loopback port 3001. Prometheus and Alertmanager are on
 loopback ports 9090 and 9093. Tempo and Loki are on the Docker network.
 Use the deployment's private operator access and password on shared hosts.
 The in-repo Alertmanager profile records alerts locally. Set
-`DEADBOLT_ALERTMANAGER_CONFIG` to the path of the operator-owned configuration
-with its verified on-call receiver before using it as a paging service.
+`DEADBOLT_ALERTMANAGER_CONFIG=../telemetry/alertmanager-webhook.yaml`
+and set `DEADBOLT_OPERATOR_WEBHOOK_URL_FILE` to the absolute path of a file
+containing the private HTTPS receiver URL. Keep the file outside the repository
+and readable by the Alertmanager container user. The telemetry CI smoke uses
+this configuration with an isolated HTTP receiver and requires an actual
+notification delivery.
 
 In Grafana Explore, query `deadbolt_execution_metrics_available` and
 `deadbolt_outbox_metrics_available` before interpreting queue charts. A zero
@@ -79,7 +83,8 @@ curl -fsS http://127.0.0.1:9093/api/v2/alerts
 
 Expect a nonzero validation exit and the firing
 `DeadboltBackupValidationFailed` alert with `check=readiness`. Confirm
-notification receipt separately when verifying a hosted receiver.
+notification receipt through the team's on-call channel during hosted
+acceptance.
 
 ## Telemetry loss or log flood
 

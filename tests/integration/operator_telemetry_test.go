@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -112,7 +113,32 @@ func TestOperatorTelemetryStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	metrics := &http.Server{Handler: api.Config.Handler, ReadHeaderTimeout: 3 * time.Second}
+	notifications := make(chan struct{}, 1)
+	smokeMux := http.NewServeMux()
+	smokeMux.Handle("GET /metrics", api.Config.Handler)
+	smokeMux.HandleFunc("POST /notifications", func(w http.ResponseWriter, r *http.Request) {
+		var notification struct {
+			Status string `json:"status"`
+			Alerts []struct {
+				Status string            `json:"status"`
+				Labels map[string]string `json:"labels"`
+			} `json:"alerts"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&notification); err != nil {
+			http.Error(w, "Invalid notification", http.StatusBadRequest)
+			return
+		}
+		for _, alert := range notification.Alerts {
+			if alert.Status == "firing" && alert.Labels["alertname"] == "DeadboltCompatibleWorkerMissing" && notification.Status == "firing" {
+				select {
+				case notifications <- struct{}{}:
+				default:
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	metrics := &http.Server{Handler: smokeMux, ReadHeaderTimeout: 3 * time.Second}
 	defer metrics.Close()
 	go func() { _ = metrics.Serve(metricsListener) }()
 
@@ -184,6 +210,11 @@ func TestOperatorTelemetryStack(t *testing.T) {
 	query := url.QueryEscape("deadbolt_execution_metrics_available")
 	check("prometheus", grafanaProxy+"prometheus/api/v1/query?query="+query, `"1"]`)
 	check("alertmanager", "http://127.0.0.1:9093/api/v2/alerts", "DeadboltCompatibleWorkerMissing")
+	select {
+	case <-notifications:
+	case <-ctx.Done():
+		t.Fatal("Alertmanager did not deliver the firing alert to the operator webhook")
+	}
 }
 
 func TestTelemetryOutageDoesNotBlockRun(t *testing.T) {
