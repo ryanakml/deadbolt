@@ -22,7 +22,7 @@ It does **not** claim the step, create an attempt, hold a lease, or start a
 runner. There is no process anywhere holding this wait open.
 
 ```text
-build ──▶ [ approval: WAITING / APPROVAL ] ──▶ publish
+build ──▶ [ approval: WAITING / APPROVAL ] ──▶ choice
              ▲
              └── a person decides, later
 ```
@@ -40,61 +40,37 @@ A run waiting three days for a human costs one row, not one process. See
 ## 2. Defining an approval node
 
 ```ts
-import { approvalNode, defineWorkflow } from "@runtime/sdk";
+import { approvalNode, input, output } from "@runtime/sdk";
 
-export const publishReport = defineWorkflow({
-  name: "publish-report",
-  inputSchema: reportInput,
-  outputSchema: reportOutput,
-  nodes: [
-    {
-      id: "build",
-      type: "task",
-      task: buildReport,
-      input: {
-        /* ... */
-      },
+const gate = approvalNode(
+  "gate",
+  {
+    payload: {
+      question: "Publish the generated report?",
+      documentId: input("/documentId"),
+      risk: output("build", "/risk"),
     },
-    approvalNode(
-      "gate",
-      {
-        payload: {
-          question: "Publish the generated report?",
-          documentId: input("/documentId"),
-          risk: output("build", "/risk"),
-        },
-        outputSchema: {
-          type: "object",
-          properties: {
-            decision: { type: "string" },
-            actorId: { type: "string" },
-          },
-          required: ["decision"],
-        },
+    outputSchema: {
+      type: "object",
+      properties: {
+        decision: { type: "string" },
+        actorId: { type: "string" },
       },
-      ["build"], // after
-    ),
-    {
-      id: "publish",
-      type: "task",
-      task: publishReport,
-      input: {
-        /* ... */
-      },
+      required: ["decision"],
     },
-  ],
-  output: { reportUrl: output("publish", "/reportUrl") },
-});
+  },
+  ["build"], // after
+);
 ```
 
 ### Configuration
 
-| Field                | Required | Meaning                                                                  |
-| -------------------- | -------- | ------------------------------------------------------------------------ |
-| `payload`            | no       | The request shown to the approver. Stored verbatim.                      |
-| `outputSchema`       | no       | Schema the committed decision output is validated against.               |
-| `requiredPermission` | no       | Must be `approvals:decide` if present. Omitting it means the same thing. |
-| `expiresInMs`        | no       | Shortens the 24h default wait. Always clamped to the run lifetime.       |
+| Field                | Required | Meaning                                                                    |
+| -------------------- | -------- | -------------------------------------------------------------------------- |
+| `payload`            | no       | The request shown to the approver. References are resolved before storage. |
+| `outputSchema`       | no       | Schema the committed decision output is validated against.                 |
+| `requiredPermission` | no       | Must be `approvals:decide` if present. Omitting it means the same thing.   |
+| `expiresInMs`        | no       | Shortens the 24h default wait. Always clamped to the run lifetime.         |
 
 An approval with no config, or one that names a different permission, is
 **rejected at registration**. It fails closed before a run ever exists rather
@@ -106,6 +82,10 @@ An approval node may not also declare `task`, `input`, `choice`, `merge`, or
 ---
 
 ## 3. Execution success is not business approval
+
+The [document approval example](../sdk/typescript/examples/document-approval/README.md)
+walks through both decisions on a local stack. On rejection, the run records
+`published: false` and inspection shows zero publish attempts.
 
 This is the single most important idea in this document.
 

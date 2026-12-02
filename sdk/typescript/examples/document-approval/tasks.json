@@ -1,0 +1,85 @@
+[
+  {
+    "name": "draft",
+    "entrypoint": "tasks/draft.js",
+    "recovery": "safe",
+    "timeoutMs": 30000,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "finding": {
+          "type": "string"
+        }
+      },
+      "required": ["title", "finding"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "brief": {
+          "type": "string"
+        }
+      },
+      "required": ["brief"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "publish",
+    "entrypoint": "tasks/publish.js",
+    "recovery": "safe",
+    "timeoutMs": 30000,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "brief": {
+          "type": "string"
+        }
+      },
+      "required": ["brief"],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "published": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": ["published", "message"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "hold",
+    "entrypoint": "tasks/hold.js",
+    "recovery": "safe",
+    "timeoutMs": 30000,
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "published": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": ["published", "message"],
+      "additionalProperties": false
+    }
+  }
+]
