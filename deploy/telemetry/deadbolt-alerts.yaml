@@ -29,6 +29,13 @@ groups:
         annotations:
           summary: An open reconciliation hold is over one hour old
           runbook: backup-and-disaster-recovery.md
+      - alert: DeadboltTaskLogBudgetDrops
+        expr: increase(deadbolt_task_logs_dropped_total[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Task log ingestion dropped diagnostic lines
+          runbook: observability.md
       - alert: DeadboltExecutionMetricsUnavailable
         expr: "(deadbolt_execution_metrics_available == 0) or (deadbolt_outbox_metrics_available == 0) or absent(deadbolt_execution_metrics_available) or absent(deadbolt_outbox_metrics_available)"
         for: 1m
