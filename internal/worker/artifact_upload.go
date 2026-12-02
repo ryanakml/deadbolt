@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 // Scoped artifact upload from the worker agent (Blueprint §18.2).
@@ -29,7 +31,7 @@ const (
 	InlineResultLimitBytes = 256 << 10
 	// MaxArtifactUploadBytes mirrors the per-object maximum enforced
 	// server-side (artifacts.MaxObjectBytes). Equality is asserted in tests.
-	MaxArtifactUploadBytes = 100 << 20
+	MaxArtifactUploadBytes = limits.ArtifactObjectBytes
 	// ArtifactUploadMarkerKey is the platform-reserved marker a task returns
 	// to request an intentional upload of bytes that fit inline JSON.
 	// Canonical shape; the TypeScript SDK builds the same marker.

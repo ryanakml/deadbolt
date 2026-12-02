@@ -3,6 +3,8 @@ package contracts
 import (
 	"math"
 	"strconv"
+
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 func ValidateTask(task any) error {
@@ -160,7 +162,7 @@ func ValidateWorkflow(manifest any, definitions []any) error {
 	if len(nodes) == 0 {
 		return failure("EMPTY_NODES")
 	}
-	if len(nodes) > 50 {
+	if len(nodes) > limits.WorkflowNodes {
 		return failure("NODE_COUNT_EXCEEDED")
 	}
 	if !ValidateAgainst(m, "manifest/workflow.schema.json") {
@@ -755,10 +757,15 @@ func ValidateDeployment(v any) error {
 	if err := checkJSON(v, 0); err != nil {
 		return err
 	}
+	m := obj(v)
+	for _, workflow := range arr(m["workflows"]) {
+		if len(arr(obj(workflow)["nodes"])) > limits.WorkflowNodes {
+			return failure("NODE_COUNT_EXCEEDED")
+		}
+	}
 	if !ValidateAgainst(v, "manifest/deployment.schema.json") {
 		return failure("INVALID_MANIFEST")
 	}
-	m := obj(v)
 	names := map[string]bool{}
 	for _, w := range arr(m["workflows"]) {
 		name := str(obj(w)["name"])

@@ -32,7 +32,7 @@ PostgreSQL 18 is configured to ship closed WAL segments directly to the external
 Nightly physical base backups are created using `scripts/take-base-backup.sh`, scheduled via cron (`deploy/cron/deadbolt-backup.cron` & `scripts/setup-backup-cron.sh`):
 
 - Destination: `s3://${DEADBOLT_STORAGE_S3_BUCKET}/postgres/basebackups/base_<TIMESTAMP>.tar.gz`
-- Bounded Retention: Strict 14-backup retention policy (`RETENTION_COUNT=14`). Backups older than the 14 most recent backups are automatically purged from S3 and local storage.
+- Base backups and WAL expire after 30 days. Apply the two prefix-scoped rules in `deploy/backup-lifecycle.json` to the dedicated backup bucket during provisioning. The nightly backup reports failure if it cannot verify the enabled rules. For a versioned backup bucket, verify provider policy expires all data-bearing versions within the same retention window.
 - Each backup script forces a WAL switch and verifies the exact completed segment appears in the configured archive destination.
 
 ### 2.3 Volume Independence
@@ -55,7 +55,7 @@ The cluster initialization workflow in `scripts/bootstrap-staging-cluster.sh` es
 3. Waits for PostgreSQL healthcheck (verifying schema/role initialization).
 4. Creates the initial physical base backup and triggers an immediate WAL switch via `scripts/bootstrap-initial-backup.sh`.
 5. Verifies backup and WAL readiness via `scripts/check-backup-readiness.sh`.
-6. Configures nightly base backup cron with 14-day retention via `scripts/setup-backup-cron.sh`.
+6. Configures nightly base backup cron with 30-day retention via `scripts/setup-backup-cron.sh`.
 7. Records the durable bootstrap marker `/opt/deadbolt/releases/bootstrap_complete` only upon 100% successful completion.
    Subsequent promotions require this marker and verify backup readiness before running candidate migrations.
 
@@ -367,3 +367,9 @@ The disaster recovery and reconciliation workflow was validated end-to-end via a
 - Staging currently operates on a single EC2 host without active cross-AZ failover.
 - In the event of catastrophic AWS AZ failure, RTO is dependent on provisioning a new instance in an alternate AZ and executing the PITR procedure outlined in Section 4.
 - Production architecture will utilize managed multi-AZ PostgreSQL (Aurora or RDS) and decoupled ECS/EKS task runner services.
+
+## Reapplying project deletions
+
+The live restore path stops both control-plane slots before replacing PostgreSQL. It runs the authoritative recovery command with the artifact store configuration, reapplies the independent deletion journal, and leaves execution in read-only mode.
+
+Use `--drill --disaster-recovery` to verify the ledger on an isolated database. The drill needs outbound access to list deletion tombstones. It leaves existing objects in the live artifact bucket intact. See [data lifecycle and project deletion](data-lifecycle.md) for the prefix, access, and evidence requirements.

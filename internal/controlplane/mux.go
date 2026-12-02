@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -59,6 +60,11 @@ func BuildMuxWithComponents(cfg auth.Config, pool *pgxpool.Pool, healthChecker *
 		store := auth.NewSessionStore(pool)
 		storagePool := storage.NewPool(pool)
 		tenantService := tenant.NewService(storagePool)
+		if store, ok := artifacts.StoreFromEnv(); ok {
+			if journal, ok := store.(tenant.ProjectDeletionJournal); ok {
+				tenantService.SetProjectDeletionJournal(journal)
+			}
+		}
 		tenantHandler := tenant.NewHTTPHandler(tenantService, pool, store, cfg)
 		tenantHandler.RegisterRoutes(mux)
 		deploymentSvc := deployment.NewService(storagePool, tenantService)
@@ -258,5 +264,41 @@ func BuildMuxWithComponents(cfg auth.Config, pool *pgxpool.Pool, healthChecker *
 		}
 	}
 
-	return mux
+	if pool == nil {
+		return mux
+	}
+
+	// A restored database with an incomplete deletion journal cannot serve
+	// customer data, even if a control-plane slot restarts during recovery.
+	outer := http.NewServeMux()
+	customerAPI := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var required bool
+		err := pool.QueryRow(r.Context(), `SELECT deletion_replay_required FROM system_recovery_controls WHERE id=1`).Scan(&required)
+		if err != nil || required {
+			code := "RECOVERY_ACCESS_UNAVAILABLE"
+			message := "Customer access is unavailable while recovery is being verified."
+			if err != nil {
+				code = "RECOVERY_CONTROLS_UNAVAILABLE"
+				message = "System recovery controls are unavailable."
+			}
+			requestID := r.Header.Get("X-Request-ID")
+			if requestID == "" {
+				requestID = "req_anon"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-ID", requestID)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(worker.ErrorEnvelopeDTO{
+				Code: code, Message: message, RequestID: requestID, Details: map[string]any{}, Retryable: true,
+			})
+			return
+		}
+
+		mux.ServeHTTP(w, r)
+	})
+	outer.Handle("/api/", customerAPI)
+	outer.Handle("/v1/", customerAPI)
+	outer.Handle("/worker/", customerAPI)
+	outer.Handle("/", mux)
+	return outer
 }

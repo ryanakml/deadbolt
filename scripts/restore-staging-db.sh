@@ -196,12 +196,18 @@ validate_recovery_state() {
   mode=$(docker exec -e PGPASSWORD="$pw" "$container" psql -U deadbolt_admin -d deadbolt_staging -t -A -c "SELECT mode FROM system_recovery_controls WHERE id = 1;" 2>/dev/null || echo "")
   local flags
   flags=$(docker exec -e PGPASSWORD="$pw" "$container" psql -U deadbolt_admin -d deadbolt_staging -t -A -c "SELECT admission_enabled::text || ',' || dispatch_enabled::text || ',' || schedules_enabled::text FROM system_recovery_controls WHERE id = 1;" 2>/dev/null || echo "")
+  local ledger_pending
+  ledger_pending=$(docker exec -e PGPASSWORD="$pw" "$container" psql -U deadbolt_admin -d deadbolt_staging -t -A -c "SELECT deletion_replay_required FROM system_recovery_controls WHERE id = 1;" 2>/dev/null || echo "")
   local incidents
   incidents=$(docker exec -e PGPASSWORD="$pw" "$container" psql -U deadbolt_admin -d deadbolt_staging -t -A -c "SELECT count(*) FROM disaster_recovery_incidents WHERE recovery_point = '${RECOVERY_POINT_ISO}'::timestamptz;" 2>/dev/null || echo "0")
   local holds
   holds=$(docker exec -e PGPASSWORD="$pw" "$container" psql -U deadbolt_admin -d deadbolt_staging -t -A -c "SELECT count(*) FROM reconciliation_cases WHERE reason = 'DISASTER_RECOVERY_HOLD';" 2>/dev/null || echo "0")
   if [[ "$mode" != "READ_ONLY" || "$flags" != "f,f,f" ]]; then
     err "RECOVERY VALIDATION FAILED: expected READ_ONLY with admission/dispatch/schedules disabled, got mode='$mode' flags='$flags'."
+    return 1
+  fi
+  if [[ "$ledger_pending" != "f" ]]; then
+    err "RECOVERY VALIDATION FAILED: project deletion ledger replay is incomplete."
     return 1
   fi
   if [[ ! "$incidents" =~ ^[1-9][0-9]*$ ]]; then
@@ -250,6 +256,25 @@ if [[ -f "$CONFIG_FILE" ]]; then
 fi
 
 S3_BUCKET="${DEADBOLT_STORAGE_S3_BUCKET:-$S3_BUCKET}"
+
+export DEADBOLT_ARTIFACTS_S3_USE_SSL="${DEADBOLT_ARTIFACTS_S3_USE_SSL:-true}"
+ARTIFACT_STORE_ENV=(
+  -e DEADBOLT_ARTIFACTS_S3_ENDPOINT
+  -e DEADBOLT_ARTIFACTS_S3_BUCKET
+  -e DEADBOLT_ARTIFACTS_S3_ACCESS_KEY
+  -e DEADBOLT_ARTIFACTS_S3_SECRET_KEY
+  -e DEADBOLT_ARTIFACTS_S3_REGION
+  -e DEADBOLT_ARTIFACTS_S3_USE_SSL
+)
+if [[ "$MODE" == "destructive" ]]; then
+  DISASTER_RECOVERY=true
+fi
+if [[ "$DISASTER_RECOVERY" == "true" ]] &&
+   [[ -z "${DEADBOLT_ARTIFACTS_S3_ENDPOINT:-}" || -z "${DEADBOLT_ARTIFACTS_S3_BUCKET:-}" ||
+      -z "${DEADBOLT_ARTIFACTS_S3_ACCESS_KEY:-}" || -z "${DEADBOLT_ARTIFACTS_S3_SECRET_KEY:-}" ]]; then
+  err "RECOVERY ABORTED: Artifact store configuration is required to reapply the deletion journal."
+  exit 1
+fi
 
 # Resolve authoritative PostgreSQL image digest:
 # 1. Explicit caller environment input ($CALLER_POSTGRES_IMAGE)
@@ -301,10 +326,14 @@ if [[ -n "${DEADBOLT_STORAGE_S3_REGION:-${AWS_DEFAULT_REGION:-}}" ]]; then
 fi
 
 TMP_DIR=$(mktemp -d)
+DRILL_NETWORK=""
 cleanup() {
   if [[ "$MODE" == "drill" ]]; then
     log "Cleaning up isolated recovery drill container and temporary files..."
     docker rm -f "$DRILL_CONTAINER_NAME" 2>/dev/null || true
+    if [[ -n "$DRILL_NETWORK" ]]; then
+      docker network rm "$DRILL_NETWORK" >/dev/null 2>&1 || true
+    fi
   fi
   if [[ -n "${TMP_DIR:-}" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR" 2>/dev/null || {
@@ -410,10 +439,16 @@ if [[ "$MODE" == "drill" ]]; then
 
   DRILL_IMG="$DEADBOLT_POSTGRES_IMAGE"
 
+  network_args=(--network none)
+  if [[ "$DISASTER_RECOVERY" == "true" ]]; then
+    DRILL_NETWORK="deadbolt-recovery-drill-egress-$$"
+    docker network create "$DRILL_NETWORK" >/dev/null
+    network_args=(--network "$DRILL_NETWORK")
+  fi
   DOCKER_ARGS=(
     run -d
     --name "$DRILL_CONTAINER_NAME"
-    --network none
+    "${network_args[@]}"
     -v "$RECOVERED_ROOT":/var/lib/postgresql
     -e PGDATA=/var/lib/postgresql/18/docker
     -e POSTGRES_PASSWORD="${DEADBOLT_DB_ADMIN_PASSWORD:-drill_admin_secret}"
@@ -481,7 +516,6 @@ if [[ "$MODE" == "drill" ]]; then
     RECOVERY_IMAGE="$(resolve_recovery_image)" || exit 1
     DRILL_DB_URL="postgres://deadbolt_admin:${DEADBOLT_DB_ADMIN_PASSWORD:-drill_admin_secret}@127.0.0.1:5432/deadbolt_staging?sslmode=disable"
     PREPARE_ARGS=(
-      "$CONTROL_PLANE_BIN"
       --prepare-disaster-recovery
       --recovery-point "$RECOVERY_POINT_ISO"
       --incident-at "$INCIDENT_AT_ISO"
@@ -496,7 +530,15 @@ if [[ "$MODE" == "drill" ]]; then
     # namespace so it reaches PostgreSQL on loopback; no tenant credentials
     # are involved (host-operator database authority only).
     if ! docker run --rm --network "container:${DRILL_CONTAINER_NAME}" \
+      --entrypoint "$CONTROL_PLANE_BIN" -e MIGRATOR_DATABASE_URL="$DRILL_DB_URL" \
+      -e RUNTIME_MODE=hosted "$RECOVERY_IMAGE" --migrate; then
+      err "Forward migrations failed on the recovered database."
+      exit 1
+    fi
+    if ! docker run --rm --network "container:${DRILL_CONTAINER_NAME}" \
+      --entrypoint "$CONTROL_PLANE_BIN" \
       -e MIGRATOR_DATABASE_URL="$DRILL_DB_URL" \
+      -e DEADBOLT_RECOVERY_DRILL=true "${ARTIFACT_STORE_ENV[@]}" \
       -e RUNTIME_MODE=hosted \
       "$RECOVERY_IMAGE" "${PREPARE_ARGS[@]}"; then
       err "RECOVERY DRILL FAILED: authoritative disaster preparation failed; drill database left non-active."
@@ -527,6 +569,8 @@ elif [[ "$MODE" == "destructive" ]]; then
     exit 1
   fi
 
+  log "Stopping both Deadbolt control-plane slots before replacing the database..."
+  docker compose -f "$COMPOSE_FILE" --profile slot-blue --profile slot-green stop control-plane-blue control-plane-green
   log "Stopping active staging PostgreSQL container ($LIVE_CONTAINER_NAME)..."
   docker compose -f "$COMPOSE_FILE" stop postgres
 
@@ -563,7 +607,6 @@ elif [[ "$MODE" == "destructive" ]]; then
     RECOVERY_IMAGE="$(resolve_recovery_image)" || exit 1
     LIVE_DB_URL="postgres://deadbolt_admin:${DEADBOLT_DB_ADMIN_PASSWORD}@127.0.0.1:5432/deadbolt_staging?sslmode=disable"
     LIVE_PREPARE_ARGS=(
-      "$CONTROL_PLANE_BIN"
       --prepare-disaster-recovery
       --recovery-point "$RECOVERY_POINT_ISO"
       --incident-at "$INCIDENT_AT_ISO"
@@ -577,7 +620,15 @@ elif [[ "$MODE" == "destructive" ]]; then
     # One-off operator container sharing the live database network namespace
     # (host-operator database authority only; no tenant credentials involved).
     if ! docker run --rm --network "container:${LIVE_CONTAINER_NAME}" \
+      --entrypoint "$CONTROL_PLANE_BIN" -e MIGRATOR_DATABASE_URL="$LIVE_DB_URL" \
+      -e RUNTIME_MODE=hosted "$RECOVERY_IMAGE" --migrate; then
+      err "Forward migrations failed on the recovered database."
+      exit 1
+    fi
+    if ! docker run --rm --network "container:${LIVE_CONTAINER_NAME}" \
+      --entrypoint "$CONTROL_PLANE_BIN" \
       -e MIGRATOR_DATABASE_URL="$LIVE_DB_URL" \
+      "${ARTIFACT_STORE_ENV[@]}" \
       -e RUNTIME_MODE=hosted \
       "$RECOVERY_IMAGE" "${LIVE_PREPARE_ARGS[@]}"; then
       err "Failed to apply authoritative disaster recovery preparation; live system left non-active."

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 // bootstrapOrg mirrors the membership shape returned by GET /v1/organizations.
@@ -284,7 +286,7 @@ func resolveBootstrapEnv(client *http.Client, cfg Config, orgID, projectID, name
 		}
 	}
 	var created bootstrapEnv
-	if _, err := postBootstrapJSON(client, cfg, "/v1/projects/"+projectID+"/environments", orgID, map[string]any{"name": name, "max_concurrency": 10}, &created); err != nil {
+	if _, err := postBootstrapJSON(client, cfg, "/v1/projects/"+projectID+"/environments", orgID, map[string]any{"name": name, "max_concurrency": limits.ConcurrentAttempts}, &created); err != nil {
 		return bootstrapEnv{}, false, err
 	}
 	if created.ID == "" {

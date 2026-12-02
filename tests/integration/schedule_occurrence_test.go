@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/execution"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/scheduling"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
@@ -405,15 +406,14 @@ func TestOccurrenceSkipsOnQuotaWithoutBacklog(t *testing.T) {
 	defer f.tenant.cleanup()
 	ctx := context.Background()
 
-	// Fill the environment admission cap (Blueprint §27.1 allows 100 concurrent
-	// nonterminal runs) with nonterminal runs so the occurrence is refused.
+	// Fill the V1 nonterminal run cap so the occurrence is refused.
 	if err := f.tenant.pool.WithTenantTx(ctx, f.orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO runs (organization_id, environment_id, deployment_id, workflow_name,
 				idempotency_key, status, revision, input, last_event_sequence, created_at, updated_at)
 			SELECT $1::uuid, $2::uuid, $3::uuid, 'filler', 'filler-'||g, 'RUNNING', 1, '{}'::jsonb, 1,
 				clock_timestamp(), clock_timestamp()
-			FROM generate_series(1, 120) g`, f.orgID, f.envID, f.deployID)
+			FROM generate_series(1, $4::integer) g`, f.orgID, f.envID, f.deployID, limits.NonterminalRuns)
 		return err
 	}); err != nil {
 		t.Fatalf("fill admission cap: %v", err)

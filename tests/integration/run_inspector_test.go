@@ -939,6 +939,19 @@ func TestRunInspectorBoundedTaskLogs(t *testing.T) {
 		t.Fatalf("expected exactly 3 items after idempotent duplicate batch, got %d", len(logsResp2.Items))
 	}
 
+	var usageCount, expectedBytes int
+	var meteredBytes int64
+	for _, entry := range logsResp2.Items {
+		expectedBytes += len(entry.Message)
+	}
+	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(u.quantity), 0)
+			FROM usage_records u JOIN task_logs l ON l.organization_id=u.organization_id AND l.id=u.source_event_id
+			WHERE l.run_id=$1::uuid AND u.meter_type='TASK_LOG_BYTES'`, runResp.ID).Scan(&usageCount, &meteredBytes)
+	}); err != nil || usageCount != 3 || meteredBytes != int64(expectedBytes) {
+		t.Fatalf("unexpected task log usage after replay: count=%d bytes=%d want bytes=%d: %v", usageCount, meteredBytes, expectedBytes, err)
+	}
+
 	// Test unauthorized log submission: different session ID trying to log to attempt
 	unauthBatch := logBatch
 	unauthBatch.SessionID = "00000000-0000-0000-0000-000000000000"

@@ -301,6 +301,14 @@ func run() error {
 		// the runtime pool so each write remains constrained by WithTenantTx(orgID) and RLS.
 		if pool != nil {
 			retentionService := execution.NewService(storage.NewPool(pool), nil)
+			var projectObjects *artifacts.Service
+			projectTenants := tenant.NewService(storage.NewPool(pool))
+			if store, ok := artifacts.StoreFromEnv(); ok {
+				projectObjects = artifacts.NewService(storage.NewPool(pool), store)
+				if journal, ok := store.(tenant.ProjectDeletionJournal); ok {
+					projectTenants.SetProjectDeletionJournal(journal)
+				}
+			}
 			// The scheduler resolves environments itself, so it needs a tenant
 			// service of its own rather than the nil one the retention path uses.
 			scheduleEngine := scheduling.NewEngine(
@@ -351,12 +359,16 @@ func run() error {
 				if _, err := retentionService.PruneExpiredTaskLogs(ctx, orgID, 1000); err != nil {
 					return err
 				}
-				// Orphan artifact collection runs on the same bounded sweep.
-				// Unconfigured stores skip silently; configured ones collect
-				// one bounded batch per pass.
-				if store, ok := artifacts.StoreFromEnv(); ok {
-					gc := artifacts.NewService(storage.NewPool(pool), store)
-					if _, err := gc.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil {
+				if err := retentionService.PruneExpiredLifecycleRecords(ctx, orgID); err != nil {
+					return err
+				}
+				if projectObjects != nil {
+					if workerEngine != nil {
+						if err := controlplane.SweepProjectDeletions(ctx, storage.NewPool(pool), projectTenants, workerEngine, projectObjects, orgID); err != nil {
+							logger.Printf("[SCHEDULER] Project deletion for %s failed: %v", orgID, err)
+						}
+					}
+					if _, err := projectObjects.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil {
 						return err
 					}
 				}

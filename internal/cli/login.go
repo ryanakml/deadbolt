@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/auth"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 // RunLogin handles "runtime login [--local] [--api-key <key>] [--org <org_id>] [--env <env>] [--control-plane-url <url>]"
@@ -325,7 +326,7 @@ func runLocalDevLogin(cfg Config, email string, customOrg string, customEnv stri
 	if envID == "" {
 		res, resBody, err = doAuthReq("POST", fmt.Sprintf("/v1/projects/%s/environments", projectID), map[string]any{
 			"name":            targetEnv,
-			"max_concurrency": 10,
+			"max_concurrency": limits.ConcurrentAttempts,
 		})
 		if err != nil {
 			return fmt.Errorf("local bootstrap create environment %s: %w", targetEnv, err)

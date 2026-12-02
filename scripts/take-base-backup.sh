@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # scripts/take-base-backup.sh
 # Performs scheduled physical base backup and bounded retention pruning (Blueprint §26, Issue #5).
-# Retains the 14 latest daily base backups and ensures continuous WAL archiving recoverability.
+# Expires base backups and archived WAL after 30 days.
 
 set -euo pipefail
 
 DRY_RUN="${DRY_RUN:-false}"
 S3_BUCKET="${DEADBOLT_STORAGE_S3_BUCKET:-}"
 CONTAINER_NAME="${DEADBOLT_POSTGRES_CONTAINER:-deadbolt-staging-postgres}"
-MAX_RETAINED_BASE_BACKUPS="${MAX_RETAINED_BASE_BACKUPS:-14}"
+BACKUP_RETENTION_DAYS=30
 
 log() {
   echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [BASE_BACKUP] $*"
@@ -20,7 +20,7 @@ err() {
 
 if [[ "$DRY_RUN" == "true" ]]; then
   log "DRY RUN mode: verifying recurring base backup and retention contract..."
-  log "DRY RUN passed: recurring base backup contract validated (max retained: $MAX_RETAINED_BASE_BACKUPS)."
+  log "DRY RUN passed: recurring base backup contract validated ($BACKUP_RETENTION_DAYS days)."
   exit 0
 fi
 
@@ -116,35 +116,35 @@ if [[ -n "$SWITCHED_WAL" ]]; then
   log "Switched WAL segment ${SWITCHED_WAL} confirmed visible in archive."
 fi
 
-# 5. Bounded retention pruning: retain latest MAX_RETAINED_BASE_BACKUPS (default 14)
-log "Enforcing bounded retention (retaining latest $MAX_RETAINED_BASE_BACKUPS base backups)..."
-
+# 5. The hosted bucket applies age-based expiry even if cron stops. Verify
+# both scoped rules without rewriting live bucket policy or deleting versions.
 if [[ -n "$S3_BUCKET" ]]; then
-  BACKUP_LIST=$(aws s3 ls "s3://${S3_BUCKET}/postgres/basebackups/" "${AWS_ARGS[@]}" 2>/dev/null | grep -E '\.tar\.gz$' || true)
-  TOTAL_COUNT=$(echo "$BACKUP_LIST" | grep -v '^[[:space:]]*$' | wc -l || echo "0")
-  if [[ "$TOTAL_COUNT" -gt "$MAX_RETAINED_BASE_BACKUPS" ]]; then
-    PRUNE_COUNT=$(( TOTAL_COUNT - MAX_RETAINED_BASE_BACKUPS ))
-    log "Found $TOTAL_COUNT base backups; pruning $PRUNE_COUNT oldest backups..."
-    OLD_BACKUPS=$(echo "$BACKUP_LIST" | grep -v '^[[:space:]]*$' | head -n "$PRUNE_COUNT" | awk '{print $4}')
-    for old_file in $OLD_BACKUPS; do
-      log "Pruning stale base backup: s3://${S3_BUCKET}/postgres/basebackups/${old_file}"
-      aws s3 rm "s3://${S3_BUCKET}/postgres/basebackups/${old_file}" "${AWS_ARGS[@]}" --only-show-errors || true
-    done
-  else
-    log "Current base backup count ($TOTAL_COUNT) is within retention limit ($MAX_RETAINED_BASE_BACKUPS)."
-  fi
+  for prefix in postgres/basebackups/ postgres/wal/; do
+    rules=$(aws s3api get-bucket-lifecycle-configuration --bucket "$S3_BUCKET" "${AWS_ARGS[@]}" \
+      --query "length(Rules[?Status=='Enabled' && Filter.Prefix=='$prefix' && Expiration.Days==\`$BACKUP_RETENTION_DAYS\`])" \
+      --output text) || {
+      err "Could not verify the backup lifecycle rule for $prefix."
+      exit 1
+    }
+    if [[ "$rules" != "1" ]]; then
+      err "Expected one enabled $BACKUP_RETENTION_DAYS-day expiration rule for $prefix."
+      exit 1
+    fi
+  done
 fi
 
+# Local archive paths are used by isolated installs. Limit cleanup to this
+# application's base backup names and PostgreSQL archive file names.
 if [[ -n "${DEADBOLT_WAL_ARCHIVE_DIR:-}" ]]; then
-  LOCAL_DIR="${DEADBOLT_WAL_ARCHIVE_DIR}/basebackups"
-  if [[ -d "$LOCAL_DIR" ]]; then
-    LOCAL_COUNT=$(find "$LOCAL_DIR" -maxdepth 1 -name '*.tar.gz' -type f | wc -l || echo "0")
-    if [[ "$LOCAL_COUNT" -gt "$MAX_RETAINED_BASE_BACKUPS" ]]; then
-      PRUNE_LOCAL=$(( LOCAL_COUNT - MAX_RETAINED_BASE_BACKUPS ))
-      log "Pruning $PRUNE_LOCAL oldest local base backups..."
-      find "$LOCAL_DIR" -maxdepth 1 -name '*.tar.gz' -type f | sort | head -n "$PRUNE_LOCAL" | xargs rm -f || true
+  find "$DEADBOLT_WAL_ARCHIVE_DIR/basebackups" -maxdepth 1 -type f \
+    -name 'base_*.tar.gz' -mtime "+$((BACKUP_RETENTION_DAYS - 1))" -delete
+  while IFS= read -r -d '' archived; do
+    name=${archived##*/}
+    if [[ "$name" =~ ^[0-9A-F]{24}([.][0-9A-F]{8}[.]backup)?$ || "$name" =~ ^[0-9A-F]{8}[.]history$ ]]; then
+      rm -- "$archived"
     fi
-  fi
+  done < <(find "$DEADBOLT_WAL_ARCHIVE_DIR" -maxdepth 1 -type f \
+    -mtime "+$((BACKUP_RETENTION_DAYS - 1))" -print0)
 fi
 
 # 6. Verify recoverability boundary via check-backup-readiness.sh (fail-closed)

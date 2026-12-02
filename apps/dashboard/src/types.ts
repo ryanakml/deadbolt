@@ -82,6 +82,7 @@ export interface Run {
 
 export interface RunSnapshot extends Run {
   lastEventSequence: number;
+  payloadExpired?: boolean;
   steps: RunStep[];
   reconciliationCases?: ReconciliationCase[];
   approvals?: Approval[];
@@ -315,4 +316,12 @@ export interface GeneratedKey {
   capabilities: string[];
   expiresAt?: string | null;
   createdAt: string;
+}
+
+export interface EnvironmentUsage {
+  limitVersion: string;
+  limits: Record<string, number>;
+  retentionDays: Record<string, number>;
+  meters: Record<string, number>;
+  reservedStorageBytes: number;
 }

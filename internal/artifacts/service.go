@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/jackc/pgx/v5"
 )
@@ -20,7 +21,7 @@ import (
 // Artifact lifecycle and integrity contract (Blueprint §18.2).
 //
 //   - Inline JSON stays 256 KiB; larger payloads use typed references.
-//   - One object is at most 100 MiB; an environment reserves at most 1 GiB.
+//   - One object is at most 100 MiB; an environment reserves at most 10 GiB.
 //   - Upload URLs are single-object presigned PUTs valid for 5 minutes.
 //   - Finalize verifies size and SHA-256 before any result may reference the
 //     artifact. S3 upload is never inside a DB transaction.
@@ -30,12 +31,12 @@ import (
 
 const (
 	// MaxObjectBytes is the initial per-object maximum (100 MiB).
-	MaxObjectBytes = 100 << 20
+	MaxObjectBytes = limits.ArtifactObjectBytes
 	// InlineJSONLimitBytes mirrors the inline payload ceiling; larger
 	// results must travel as artifact references instead of JSONB.
-	InlineJSONLimitBytes = 256 << 10
+	InlineJSONLimitBytes = limits.InlinePayloadBytes
 	// EnvStorageQuotaBytes bounds pre-upload reservation per environment.
-	EnvStorageQuotaBytes = 1 << 30
+	EnvStorageQuotaBytes = limits.EnvironmentArtifactStorageBytes
 	// PresignPutTTL is the single-object upload window (5 minutes).
 	PresignPutTTL = 5 * time.Minute
 	// PresignGetTTL bounds scoped download URLs (5 minutes).
@@ -697,11 +698,23 @@ func (s *Service) DownloadURL(
 	return url, env, expiresAt, nil
 }
 
-// CollectGarbage deletes one bounded batch of safe orphans: unfinalized
-// uploads past the 24h grace, and finalized artifacts past grace that no run
-// output references. Referenced artifacts (including all active-run outputs)
-// are retained. DELETING is durable: provider work happens only after that
-// transition commits, and failures leave the row retryable on the next pass.
+const noRetainedArtifactReferences = `NOT EXISTS (
+					SELECT 1 FROM runs r
+					WHERE r.organization_id=a.organization_id AND r.environment_id=a.environment_id
+					  AND r.payload_expired_at IS NULL
+					  AND (jsonb_path_exists(r.input, '$.**."$artifact" ? (@ == $artifactID)', jsonb_build_object('artifactID', a.id::text))
+					   OR jsonb_path_exists(r.output, '$.**."$artifact" ? (@ == $artifactID)', jsonb_build_object('artifactID', a.id::text)))
+				)
+				AND NOT EXISTS (
+					SELECT 1 FROM run_steps s JOIN runs r ON r.organization_id=s.organization_id AND r.id=s.run_id
+					WHERE s.organization_id=a.organization_id AND s.environment_id=a.environment_id
+					  AND r.payload_expired_at IS NULL
+					  AND jsonb_path_exists(s.output, '$.**."$artifact" ? (@ == $artifactID)', jsonb_build_object('artifactID', a.id::text))
+				)`
+
+// CollectGarbage deletes one bounded batch of unreferenced artifacts after
+// orphan grace or terminal retention. DELETING is durable: the provider call
+// runs after the state change commits and a failed delete can be retried.
 //
 // Lifecycle:
 //
@@ -781,17 +794,20 @@ func (s *Service) CollectGarbage(ctx context.Context, orgID string, batchSize in
 			remaining = batchSize - len(victims)
 		}
 		if remaining > 0 {
-			rows, err := tx.Query(ctx, `SELECT id::text, storage_key, status FROM artifacts
-			WHERE organization_id=$1::uuid AND (
-				(status='PENDING_UPLOAD' AND created_at < $2)
-				OR (status='READY' AND created_at < $2
-					AND NOT EXISTS (SELECT 1 FROM run_steps rs
-						WHERE rs.organization_id=$1::uuid
-							AND rs.output @> jsonb_build_object('$artifact', artifacts.id::text)))
+			rows, err := tx.Query(ctx, `SELECT a.id::text, a.storage_key, a.status
+			FROM artifacts a LEFT JOIN runs owner ON owner.organization_id=a.organization_id AND owner.id=a.run_id
+			WHERE a.organization_id=$1::uuid AND (
+				(a.status='PENDING_UPLOAD' AND a.created_at < $2)
+				OR (a.status='READY' AND (
+					a.created_at < $2
+					OR (owner.status IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+					    AND COALESCE(owner.terminal_at, owner.updated_at) <= $4)
+				)
+				AND `+noRetainedArtifactReferences+`)
 			)
-			ORDER BY created_at ASC, id ASC
+			ORDER BY a.created_at ASC, a.id ASC
 			LIMIT $3
-			FOR UPDATE SKIP LOCKED`, orgID, now.Add(-OrphanGracePeriod), remaining)
+			FOR UPDATE OF a SKIP LOCKED`, orgID, now.Add(-OrphanGracePeriod), remaining, now.Add(-30*24*time.Hour))
 			if err != nil {
 				return err
 			}
@@ -815,7 +831,12 @@ func (s *Service) CollectGarbage(ctx context.Context, orgID string, batchSize in
 				if v.status == "PENDING_UPLOAD" {
 					next = "EXPIRED"
 				}
-				tag, err := tx.Exec(ctx, `UPDATE artifacts SET status=$1 WHERE id=$2::uuid AND organization_id=$3::uuid AND status=$4`, next, v.id, orgID, v.status)
+				// Recheck references in a fresh snapshot once the candidate
+				// row is locked. A completion could have committed after
+				// the selection statement took its snapshot.
+				tag, err := tx.Exec(ctx, `UPDATE artifacts a SET status=$1
+					WHERE a.id=$2::uuid AND a.organization_id=$3::uuid AND a.status=$4
+					  AND (a.status <> 'READY' OR (`+noRetainedArtifactReferences+`))`, next, v.id, orgID, v.status)
 				if err != nil {
 					return err
 				}

@@ -118,7 +118,11 @@ func (h *HTTPHandler) CreateRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ErrWorkflowTooLarge) {
-			errJSON(w, r, http.StatusUnprocessableEntity, "WORKFLOW_TOO_LARGE", "Workflow exceeds the 50-node limit")
+			errJSON(w, r, http.StatusUnprocessableEntity, "WORKFLOW_TOO_LARGE", "Workflow exceeds the 200-node limit")
+			return
+		}
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			errJSON(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot accept new runs.")
 			return
 		}
 		if errors.Is(err, ErrRunQuotaExceeded) {
@@ -205,12 +209,20 @@ func (h *HTTPHandler) Rerun(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, r, http.StatusNotFound, "NOT_FOUND", "Run not found")
 			return
 		}
+		if errors.Is(err, ErrRunPayloadExpired) {
+			errJSON(w, r, http.StatusGone, "RUN_PAYLOAD_EXPIRED", "The original input has expired. Provide new input to rerun this workflow.")
+			return
+		}
 		if errors.Is(err, ErrIdempotencyConflict) {
 			errJSON(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD", "Idempotency key already used with different payload")
 			return
 		}
 		if errors.Is(err, ErrDeploymentNotFound) {
 			errJSON(w, r, http.StatusNotFound, "DEPLOYMENT_NOT_FOUND", "Specified deployment was not found")
+			return
+		}
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			errJSON(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot accept new runs.")
 			return
 		}
 		if errors.Is(err, ErrRunQuotaExceeded) {
