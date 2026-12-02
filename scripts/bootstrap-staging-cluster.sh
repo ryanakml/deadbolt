@@ -40,6 +40,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   DEADBOLT_OIDC_ISSUER="https://mock-issuer.com" \
   DEADBOLT_OIDC_CLIENT_ID="mock_client_id" \
   DEADBOLT_OIDC_CLIENT_SECRET="mock_client_secret" \
+  DEADBOLT_WEBHOOK_ENCRYPTION_KEY="$(printf '%064d' 0)" \
   DEADBOLT_OIDC_CLI_CLIENT_ID="mock_cli_client_id" \
   DEADBOLT_STAGING_DOMAIN="staging.deadbolt.cloud" \
   docker compose -f "$COMPOSE_FILE" --profile slot-blue --profile slot-green config --quiet || { err "Staging Compose validation failed"; exit 1; }
@@ -134,6 +135,11 @@ fi
 
 if [[ ! "${DEADBOLT_IMAGE:-}" =~ ^.+@sha256:[a-f0-9]{64}$ ]]; then
   err "DEADBOLT_IMAGE is required as an immutable control-plane reference (format: ghcr.io/ryanakml/deadbolt/control-plane@sha256:...)"
+  exit 1
+fi
+
+if [[ -z "${DEADBOLT_WEBHOOK_ENCRYPTION_KEY:-}" ]]; then
+  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY is required in $CONFIG_FILE or via environment."
   exit 1
 fi
 

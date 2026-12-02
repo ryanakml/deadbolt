@@ -660,8 +660,15 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=s",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock_cli_client_id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("0", 64),
 		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee",
 	}
+	cmdMissingKey := exec.Command("/bin/bash", "../../scripts/rollback-staging.sh")
+	cmdMissingKey.Env = append(append([]string(nil), cmdWithConfig.Env...), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=")
+	if out, err := cmdMissingKey.CombinedOutput(); err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY is missing") {
+		t.Fatalf("expected rollback preflight to reject an empty webhook key: %v\n%s", err, out)
+	}
+
 	out, err := cmdWithConfig.CombinedOutput()
 	outputStr := string(out)
 
@@ -1353,6 +1360,7 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	out, err := cmd.CombinedOutput()
@@ -1361,11 +1369,9 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 	}
 }
 
-// TestStagingSlotsReceiveCLIOIDCClientID proves both staging control-plane
-// slots receive DEADBOLT_OIDC_CLI_CLIENT_ID (the public CLI PKCE client,
-// distinct from the browser BFF client) and that Compose fails closed when
-// it is missing, so hosted CLI login can never deploy against slots without it.
-func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
+// TestStagingSlotsReceiveRequiredConfig verifies that both slots require the
+// public CLI PKCE client and the webhook encryption key before rollout.
+func TestStagingSlotsReceiveRequiredConfig(t *testing.T) {
 	composeBytes, err := os.ReadFile("../../deploy/compose/docker-compose.staging.yml")
 	if err != nil {
 		t.Fatalf("failed to read staging compose: %v", err)
@@ -1397,20 +1403,28 @@ func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
 		return string(out), err
 	}
 
-	// Missing CLI client ID must fail closed before an incomplete deployment starts.
-	if out, err := composeConfig(); err == nil {
+	key := strings.Repeat("0", 64)
+	keyEnv := "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + key
+	clientEnv := "DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id"
+	if out, err := composeConfig(keyEnv, "DEADBOLT_OIDC_CLI_CLIENT_ID="); err == nil {
 		t.Fatalf("expected staging Compose config to fail without DEADBOLT_OIDC_CLI_CLIENT_ID, succeeded:\n%s", out)
 	} else if !strings.Contains(out, "DEADBOLT_OIDC_CLI_CLIENT_ID") {
 		t.Fatalf("expected missing-variable error to name DEADBOLT_OIDC_CLI_CLIENT_ID, got:\n%s", out)
 	}
 
-	// Provided CLI client ID must reach both rendered slots.
-	rendered, err := composeConfig("DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id")
+	if out, err := composeConfig(clientEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="); err == nil || !strings.Contains(out, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY") {
+		t.Fatalf("expected staging Compose to reject an empty webhook key: %v\n%s", err, out)
+	}
+
+	rendered, err := composeConfig(clientEnv, keyEnv)
 	if err != nil {
 		t.Fatalf("expected staging Compose config with CLI client ID to succeed: %v\n%s", err, rendered)
 	}
 	if got := strings.Count(rendered, "DEADBOLT_OIDC_CLI_CLIENT_ID: mock-cli-client-id"); got != 2 {
 		t.Fatalf("expected rendered CLI client ID in both slots, found %d occurrence(s)", got)
+	}
+	if got := strings.Count(rendered, `DEADBOLT_WEBHOOK_ENCRYPTION_KEY: "`+key+`"`); got != 2 {
+		t.Fatalf("expected rendered webhook key in both slots, found %d occurrence(s)", got)
 	}
 }
 
@@ -2014,6 +2028,7 @@ func TestRollbackStagingImmutableEdgeSafety(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
