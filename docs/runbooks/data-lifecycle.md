@@ -27,7 +27,7 @@ Use **Settings → Delete a project** as an active Owner. Select **Cancel** or *
 3. The control plane archives a minimal tombstone in the artifact bucket outside the database backup timeline before acknowledging the request. If the archive is temporarily unavailable, retry with the same idempotency key.
 4. Once the workers are frozen and signed uploads have expired, the background worker deletes objects and then the project records. The ledger remains as recovery evidence.
 
-Confirm deletion by checking project absence, the `PURGED` ledger state and object absence. If deletion stalls, check the target project's unsettled runs, worker freeze time and the object store's authorization and connectivity. A resumed sweep uses the same tombstone and object keys. Escalate a pending purge approaching its deadline.
+Confirm deletion by checking project absence, the `PURGED` ledger state and object absence. If deletion stalls, check the target project's unsettled runs, worker freeze time and the object store's authorization and connectivity. Each sweep records which project it attempted. Eligible projects take turns so an object-store failure leaves later projects able to purge. A resumed sweep uses the same tombstone and object keys. Escalate a pending purge approaching its deadline.
 
 ## Restore
 

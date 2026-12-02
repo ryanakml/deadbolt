@@ -282,3 +282,112 @@ func TestProjectDeletionPurgesAndReappliesAfterDatabaseRestore(t *testing.T) {
 		t.Fatalf("verify restored deletion: report=%+v err=%v", report, err)
 	}
 }
+
+type deletionFailureStore struct {
+	artifacts.ObjectStore
+	failedKey string
+	failure   error
+}
+
+func (s *deletionFailureStore) Delete(ctx context.Context, key string) error {
+	if key == s.failedKey {
+		return s.failure
+	}
+	return s.ObjectStore.Delete(ctx, key)
+}
+
+func TestProjectDeletionObjectFailureDoesNotStarveOtherProjects(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tc, server, orgID, _, _, rawStore := setupArtifactSuite(t, "deletion-order")
+	defer tc.cleanup()
+	defer server.Close()
+	tc.service.SetProjectDeletionJournal(rawStore.(*artifacts.S3Store))
+
+	var ownerID string
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		return tx.QueryRow(ctx, `SELECT user_id::text FROM organization_members
+			WHERE organization_id=$1::uuid AND role='Owner'`, orgID).Scan(&ownerID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	audit := &tenant.AuditContext{ActorID: &ownerID, ActorType: tenant.IdentityTypeHuman, Role: tenant.RoleOwner}
+
+	queue := func(name string, dueInDays int) (string, string) {
+		t.Helper()
+		project, err := tc.service.CreateProject(ctx, orgID, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := tc.service.CreateEnvironment(ctx, orgID, project.ID, tenant.EnvStaging, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := "deletion-order/" + project.ID
+		payload := []byte(name)
+		url, _, err := rawStore.PresignPut(ctx, key, "application/octet-stream", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		putObjectBytes(t, url, payload)
+		if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO artifacts
+				(organization_id, environment_id, storage_key, size_bytes, sha256_hash, status, created_at)
+				VALUES ($1::uuid, $2::uuid, $3, $4, $5, 'READY', statement_timestamp()-interval '10 minutes')`,
+				orgID, env.ID, key, len(payload), sha256Hex(payload))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tc.service.RequestProjectDeletion(ctx, orgID, project.ID, tenant.ProjectDeletionCancel, audit); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE deletion_ledger
+				SET workers_frozen_at=statement_timestamp()-interval '10 minutes',
+				    purge_due_at=statement_timestamp()+($3::integer * interval '1 day')
+				WHERE organization_id=$1::uuid AND resource_type='PROJECT' AND resource_id=$2::uuid`,
+				orgID, project.ID, dueInDays)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return project.ID, key
+	}
+
+	blockedID, blockedKey := queue("Project whose object deletion fails", 1)
+	readyID, readyKey := queue("Project with healthy object deletion", 2)
+	providerErr := errors.New("simulated object deletion failure")
+	store := &deletionFailureStore{ObjectStore: rawStore, failedKey: blockedKey, failure: providerErr}
+	engine := execution.NewWorkerEngine(tc.pool, nil)
+	sweep := func() error {
+		return controlplane.SweepProjectDeletions(ctx, tc.pool, tc.service, engine, artifacts.NewService(tc.pool, store), orgID)
+	}
+
+	if err := sweep(); !errors.Is(err, providerErr) {
+		t.Fatalf("earliest project should encounter the provider error, got %v", err)
+	}
+	if err := sweep(); err != nil {
+		t.Fatalf("another project should progress despite the provider error: %v", err)
+	}
+	if _, err := tc.service.GetProject(ctx, orgID, blockedID); err != nil {
+		t.Fatalf("failed project should remain pending: %v", err)
+	}
+	if _, err := rawStore.Stat(ctx, blockedKey); err != nil {
+		t.Fatalf("failed project object should remain available to retry: %v", err)
+	}
+	if _, err := tc.service.GetProject(ctx, orgID, readyID); !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("later project should be purged: %v", err)
+	}
+	if _, err := rawStore.Stat(ctx, readyKey); !errors.Is(err, artifacts.ErrObjectNotFound) {
+		t.Fatalf("later project object should be gone: %v", err)
+	}
+
+	store.failedKey = ""
+	if err := sweep(); err != nil {
+		t.Fatalf("failed project should retry: %v", err)
+	}
+	if _, err := tc.service.GetProject(ctx, orgID, blockedID); !errors.Is(err, tenant.ErrNotFound) {
+		t.Fatalf("first project should purge after recovering: %v", err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/execution"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
+	"github.com/jackc/pgx/v5"
 )
 
 // SweepProjectDeletions advances one due project each pass. Wait-mode
@@ -17,35 +18,40 @@ func SweepProjectDeletions(ctx context.Context, pool *storage.Pool, tenants *ten
 	var request tenant.ProjectDeletion
 	request.OrganizationID = orgID
 	var archived, cancelOutstanding bool
-	err := pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT d.resource_id::text, d.project_deletion_mode, d.purge_status, d.created_at, d.purge_due_at,
-			       d.archived_at IS NOT NULL,
-			       d.project_deletion_mode='CANCEL' OR d.purge_due_at <= statement_timestamp()+INTERVAL '1 hour'
-			FROM deletion_ledger d
-			WHERE d.organization_id=$1::uuid AND d.resource_type='PROJECT' AND d.project_deletion_mode IS NOT NULL
-			  AND d.purge_status='PENDING' AND (
-				d.archived_at IS NULL OR d.project_deletion_mode='CANCEL'
-				OR d.purge_due_at <= statement_timestamp()+INTERVAL '1 hour'
-				OR NOT EXISTS (
-					SELECT 1 FROM runs r JOIN environments e
-					  ON e.organization_id=r.organization_id AND e.id=r.environment_id
-					WHERE e.organization_id=d.organization_id AND e.project_id=d.resource_id
-					  AND r.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
-				)
-			  )
-			ORDER BY d.purge_due_at, d.id LIMIT 1
-		`, orgID)
-		if err != nil {
-			return err
+	// Record each selection before doing provider work. Failed or unfinished
+	// projects rotate behind other eligible deletions, including after a restart.
+	err := pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		err := tx.QueryRow(ctx, `
+			WITH candidate AS (
+				SELECT d.id FROM deletion_ledger d
+				WHERE d.organization_id=$1::uuid AND d.resource_type='PROJECT'
+				  AND d.project_deletion_mode IS NOT NULL AND d.purge_status='PENDING'
+				  AND (
+					d.archived_at IS NULL OR d.project_deletion_mode='CANCEL'
+					OR d.purge_due_at <= statement_timestamp()+INTERVAL '1 hour'
+					OR NOT EXISTS (
+						SELECT 1 FROM runs r JOIN environments e
+						  ON e.organization_id=r.organization_id AND e.id=r.environment_id
+						WHERE e.organization_id=d.organization_id AND e.project_id=d.resource_id
+						  AND r.status NOT IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+					)
+				  )
+				ORDER BY d.last_attempted_at NULLS FIRST, d.purge_due_at, d.id
+				LIMIT 1 FOR UPDATE OF d SKIP LOCKED
+			)
+			UPDATE deletion_ledger d SET last_attempted_at=statement_timestamp()
+			FROM candidate c WHERE d.id=c.id
+			RETURNING d.resource_id::text, d.project_deletion_mode, d.purge_status, d.created_at, d.purge_due_at,
+			          d.archived_at IS NOT NULL,
+			          d.project_deletion_mode='CANCEL' OR d.purge_due_at <= statement_timestamp()+INTERVAL '1 hour'
+		`, orgID).Scan(&request.ProjectID, &request.RunDisposition, &request.Status,
+			&request.RequestedAt, &request.PurgeDueAt, &archived, &cancelOutstanding)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
 		}
-		defer rows.Close()
-		if rows.Next() {
-			return rows.Scan(&request.ProjectID, &request.RunDisposition, &request.Status,
-				&request.RequestedAt, &request.PurgeDueAt, &archived, &cancelOutstanding)
-		}
-		return rows.Err()
+		return err
 	})
+
 	if err != nil || request.ProjectID == "" {
 		return err
 	}

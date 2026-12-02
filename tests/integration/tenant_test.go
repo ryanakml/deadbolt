@@ -1731,8 +1731,8 @@ func TestControlPlaneProductionMuxWiring(t *testing.T) {
 	defer tc.cleanup()
 
 	// Assert schema migration version matches expected
-	if migrator.LatestSchemaVersion != 34 {
-		t.Fatalf("expected migrator.LatestSchemaVersion to be 34, got %d", migrator.LatestSchemaVersion)
+	if migrator.LatestSchemaVersion != 35 {
+		t.Fatalf("expected migrator.LatestSchemaVersion to be 35, got %d", migrator.LatestSchemaVersion)
 	}
 
 	ctx := context.Background()
