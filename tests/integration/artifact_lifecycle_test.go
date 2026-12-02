@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -142,10 +143,9 @@ func putObjectBytes(t *testing.T, url string, data []byte) {
 // against real S3-compatible storage: reserve → PUT → finalize → Complete
 // with artifactId → typed reference output → scoped download of the bytes.
 func TestArtifactReservePutFinalizeAssociateDownload(t *testing.T) {
-	tc, server, orgID, envID, artifactSvc, _ := setupArtifactSuite(t, "happy")
+	tc, server, orgID, envID, artifactSvc, store := setupArtifactSuite(t, "happy")
 	defer tc.cleanup()
 	defer server.Close()
-	_ = artifactSvc
 	const digest = "bundle-artifact-happy-22"
 	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, artifactManifest())
 	session, ids := claimStartedArtifactAttempt(t, tc, server, orgID, envID, digest, deploymentID, "happy")
@@ -186,6 +186,32 @@ func TestArtifactReservePutFinalizeAssociateDownload(t *testing.T) {
 	if status := postWorkerJSON(t, server, "/worker/v1/complete", session.SessionToken, completion, &compResp); status != http.StatusOK {
 		t.Fatalf("artifact completion expected 200, got %d", status)
 	}
+
+	// Repeating completion must not duplicate the attempt or duration meter.
+	completion.RequestID = "artifact-complete-happy-replay"
+	if status := postWorkerJSON(t, server, "/worker/v1/complete", session.SessionToken, completion, &compResp); status != http.StatusOK {
+		t.Fatalf("artifact completion replay expected 200, got %d", status)
+	}
+	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
+		var attempts, executions, finalized int
+		var duration, storedBytes int64
+		err := tx.QueryRow(ctx, `SELECT
+			count(*) FILTER (WHERE source_event_id=$2::uuid AND meter_type='TASK_ATTEMPT' AND quantity=1),
+			count(*) FILTER (WHERE source_event_id=$2::uuid AND meter_type='TASK_EXECUTION_MS'),
+			COALESCE(sum(quantity) FILTER (WHERE source_event_id=$2::uuid AND meter_type='TASK_EXECUTION_MS'), 0),
+			count(*) FILTER (WHERE source_event_id=$3::uuid AND meter_type='ARTIFACT_BYTES_FINALIZED'),
+			COALESCE(sum(quantity) FILTER (WHERE source_event_id=$3::uuid AND meter_type='ARTIFACT_BYTES_FINALIZED'), 0)
+			FROM usage_records WHERE environment_id=$1::uuid AND source_event_id IN ($2::uuid, $3::uuid)`,
+			envID, ids.attemptID, artifactID).Scan(&attempts, &executions, &duration, &finalized, &storedBytes)
+		if err == nil && (attempts != 1 || executions != 1 || duration < 0 || finalized != 1 || storedBytes != int64(len(payload))) {
+			t.Fatalf("unexpected usage after completion replay: attempts=%d execution records=%d duration=%d artifacts=%d bytes=%d",
+				attempts, executions, duration, finalized, storedBytes)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("query attempt and artifact usage: %v", err)
+	}
+
 	var stepOutput []byte
 	var stepState string
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
@@ -236,6 +262,53 @@ func TestArtifactReservePutFinalizeAssociateDownload(t *testing.T) {
 	if ct := getResp.Header.Get("Content-Type"); ct != "application/octet-stream" {
 		t.Fatalf("download must use a safe content type, got %q", ct)
 	}
+	// Once the producer expires, an active consumer still pins the object.
+	ctx := context.Background()
+	var consumerID, storageKey string
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE runs SET terminal_at=clock_timestamp()-interval '31 days' WHERE id=$1::uuid`, ids.runID); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT storage_key FROM artifacts WHERE id=$1::uuid`, artifactID).Scan(&storageKey); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO runs (organization_id, environment_id, deployment_id, workflow_name, status, input)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, 'consumer', 'WAITING',
+			        jsonb_build_object('nested', jsonb_build_array(jsonb_build_object('$artifact', $4::text))))
+			RETURNING id::text`, orgID, envID, deploymentID, artifactID).Scan(&consumerID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	retention := execution.NewService(tc.pool, nil)
+	if err := retention.PruneExpiredLifecycleRecords(ctx, orgID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := artifactSvc.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Stat(ctx, storageKey); err != nil {
+		t.Fatalf("active consumer must pin the object after producer expiry: %v", err)
+	}
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		// A fixture for a previously terminal consumer.
+		if _, err := tx.Exec(ctx, `UPDATE runs SET status='CANCELLED' WHERE id=$1::uuid`, consumerID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE runs SET terminal_at=clock_timestamp()-interval '31 days' WHERE id=$1::uuid`, consumerID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := retention.PruneExpiredLifecycleRecords(ctx, orgID); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := artifactSvc.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil || count != 1 {
+		t.Fatalf("expected one expired object purged, got %d: %v", count, err)
+	}
+	if _, err := store.Stat(ctx, storageKey); !errors.Is(err, artifacts.ErrObjectNotFound) {
+		t.Fatalf("expired object must be absent from the store, got %v", err)
+	}
+
 }
 
 // TestArtifactFinalizeVerifiesSizeAndChecksum proves finalize fails closed:
@@ -287,7 +360,7 @@ func TestArtifactFinalizeVerifiesSizeAndChecksum(t *testing.T) {
 }
 
 // TestArtifactCapsQuotaAndShape proves admission limits: objects over 100MiB
-// are rejected before any upload, malformed digests conflict, and the 1 GiB
+// are rejected before any upload, malformed digests conflict, and the 10 GiB
 // environment reservation is enforced before a row or URL is minted.
 func TestArtifactCapsQuotaAndShape(t *testing.T) {
 	tc, server, orgID, envID, _, _ := setupArtifactSuite(t, "caps")
@@ -328,7 +401,7 @@ func TestArtifactCapsQuotaAndShape(t *testing.T) {
 		_, err := tx.Exec(ctx, `INSERT INTO artifacts
 			(organization_id, environment_id, run_id, step_id, storage_key, size_bytes, sha256_hash, status)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'quota-filler', $5, $6, 'READY')`,
-			orgID, envID, runID, stepID, int64(1<<30), sha256Hex(payload))
+			orgID, envID, runID, stepID, int64(artifacts.EnvStorageQuotaBytes), sha256Hex(payload))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -366,7 +439,7 @@ func TestArtifactQuotaAdmissionIsSerialized(t *testing.T) {
 		_, err := tx.Exec(ctx, `INSERT INTO artifacts
 			(organization_id, environment_id, run_id, step_id, storage_key, size_bytes, sha256_hash, status)
 			VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, 'quota-race-filler', $5, $6, 'READY')`,
-			orgID, envID, firstIDs.runID, firstIDs.stepID, int64((1<<30)-100), sha256Hex([]byte("filler")))
+			orgID, envID, firstIDs.runID, firstIDs.stepID, int64(artifacts.EnvStorageQuotaBytes-100), sha256Hex([]byte("filler")))
 		return err
 	}); err != nil {
 		t.Fatal(err)

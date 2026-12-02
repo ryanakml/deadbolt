@@ -17,6 +17,7 @@ export interface ValidationResult {
   errors: ValidationError[];
 }
 const APPROVAL_DECISION_CAPABILITY = "approvals:decide";
+const MAX_WORKFLOW_NODES = 200;
 
 const check = (fn: () => void): ValidationResult => {
   try {
@@ -153,7 +154,7 @@ function workflow(manifest: JSONValue, definitions: JSONValue[]): void {
   const m = object(manifest);
   if (m.manifestVersion !== 1) fail("UNSUPPORTED_MANIFEST_VERSION");
   if (!Array.isArray(m.nodes) || m.nodes.length === 0) fail("EMPTY_NODES");
-  if (m.nodes.length > 50) fail("NODE_COUNT_EXCEEDED");
+  if (m.nodes.length > MAX_WORKFLOW_NODES) fail("NODE_COUNT_EXCEEDED");
   if (!validateAgainst(m, schemas["workflow.schema.json"]))
     fail("INVALID_MANIFEST");
   validateSchema(m.inputSchema, schemas["payload-schema.schema.json"]);
@@ -620,6 +621,20 @@ export function validateWorkflowManifest(
 export function validateDeployment(value: unknown): ValidationResult {
   return check(() => {
     assertJSON(value);
+    const workflows = object(value).workflows;
+    if (Array.isArray(workflows)) {
+      for (const workflow of workflows) {
+        if (
+          workflow &&
+          typeof workflow === "object" &&
+          !Array.isArray(workflow)
+        ) {
+          const nodes = workflow.nodes;
+          if (Array.isArray(nodes) && nodes.length > MAX_WORKFLOW_NODES)
+            fail("NODE_COUNT_EXCEEDED");
+        }
+      }
+    }
     if (!validateAgainst(value, schemas["deployment.schema.json"]))
       fail("INVALID_MANIFEST");
     const m = object(value),

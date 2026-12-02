@@ -99,6 +99,8 @@ func writeJSONError(w http.ResponseWriter, r *http.Request, status int, code, me
 // contract declares, so a caller never has to parse prose.
 func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, tenant.ErrProjectDeleting):
+		writeJSONError(w, r, http.StatusConflict, "PROJECT_DELETING", err.Error())
 	case errors.Is(err, ErrScheduleNotFound):
 		writeJSONError(w, r, http.StatusNotFound, "SCHEDULE_NOT_FOUND", "Schedule not found")
 	case errors.Is(err, ErrScheduleLimitReached):

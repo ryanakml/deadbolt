@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
@@ -22,6 +23,7 @@ var (
 	ErrNoActiveDeployment    = errors.New("NO_ACTIVE_DEPLOYMENT: No active deployment found for workflow")
 	ErrDeploymentNotFound    = errors.New("DEPLOYMENT_NOT_FOUND: Deployment not found")
 	ErrWorkflowNotFound      = errors.New("WORKFLOW_NOT_FOUND: Workflow not found in deployment")
+	ErrRunPayloadExpired     = errors.New("RUN_PAYLOAD_EXPIRED: Provide new input to rerun this workflow")
 	ErrRunNotFound           = errors.New("RUN_NOT_FOUND: Run not found")
 	ErrSchemaViolation       = errors.New("SCHEMA_VIOLATION: Input does not conform to workflow schema")
 	ErrEnvironmentNotFound   = errors.New("ENVIRONMENT_NOT_FOUND: Environment not found")
@@ -35,9 +37,9 @@ var (
 
 const (
 	maxInlinePayloadBytes = worker.MaxInlinePayloadBytes
-	maxWorkflowNodes      = 50
-	maxNonterminalRuns    = 100
-	maxRunEvents          = 10000
+	maxWorkflowNodes      = limits.WorkflowNodes
+	maxNonterminalRuns    = limits.NonterminalRuns
+	maxRunEvents          = limits.RunEvents
 )
 
 type Service struct {
@@ -225,16 +227,21 @@ func (s *Service) Rerun(
 
 	var origWorkflowName, origEnvID, origDeploymentID string
 	var origInputRaw []byte
+	var payloadExpired bool
 	err := s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		return tx.QueryRow(ctx, `SELECT workflow_name, environment_id::text, deployment_id::text, input
+		return tx.QueryRow(ctx, `SELECT workflow_name, environment_id::text, deployment_id::text, input, payload_expired_at IS NOT NULL
 			FROM runs WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).
-			Scan(&origWorkflowName, &origEnvID, &origDeploymentID, &origInputRaw)
+			Scan(&origWorkflowName, &origEnvID, &origDeploymentID, &origInputRaw, &payloadExpired)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, false, ErrRunNotFound
 		}
 		return nil, false, fmt.Errorf("lookup original run for rerun: %w", err)
+	}
+
+	if payloadExpired && explicitInput == nil {
+		return nil, false, ErrRunPayloadExpired
 	}
 
 	depToUse := &origDeploymentID
@@ -269,9 +276,10 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 		}
 
 		var lastEventSeq int64
+		var payloadExpired bool
 		var rawOutput, rawError []byte
-		err = tx.QueryRow(ctx, `SELECT last_event_sequence, output, reason_code FROM runs
-			WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).Scan(&lastEventSeq, &rawOutput, &run.ReasonCode)
+		err = tx.QueryRow(ctx, `SELECT last_event_sequence, output, reason_code, payload_expired_at IS NOT NULL FROM runs
+			WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).Scan(&lastEventSeq, &rawOutput, &run.ReasonCode, &payloadExpired)
 		if err != nil {
 			return err
 		}
@@ -560,6 +568,7 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 		}
 
 		snapshot = &RunSnapshotDTO{
+			PayloadExpired:          payloadExpired,
 			RunDTO:                  *run,
 			LastEventSequence:       lastEventSeq,
 			Steps:                   steps,
@@ -1191,10 +1200,15 @@ func (s *Service) GetRunEventRetentionBounds(ctx context.Context, orgID, runID s
 	err = s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
 		var minS, maxS *int64
 		qErr := tx.QueryRow(ctx, `
-			SELECT MIN(sequence), MAX(sequence)
-			FROM run_events
-			WHERE organization_id = $1::uuid AND run_id = $2::uuid
+			SELECT CASE WHEN r.payload_expired_at IS NOT NULL THEN r.last_event_sequence + 1 ELSE MIN(e.sequence) END,
+			       COALESCE(MAX(e.sequence), r.last_event_sequence)
+			FROM runs r LEFT JOIN run_events e ON e.organization_id = r.organization_id AND e.run_id = r.id
+			WHERE r.organization_id = $1::uuid AND r.id = $2::uuid
+			GROUP BY r.id
 		`, orgID, runID).Scan(&minS, &maxS)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return ErrRunNotFound
+		}
 		if qErr != nil {
 			return qErr
 		}

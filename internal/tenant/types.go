@@ -86,6 +86,7 @@ var (
 	ErrEnvironmentMismatch  = errors.New("ENVIRONMENT_MISMATCH: Provided environment does not match the API key's scoped environment")
 	ErrInvalidRole          = errors.New("INVALID_ROLE: Role must be Viewer, Developer, Operator, Admin, or Owner")
 	ErrInvalidStatus        = errors.New("INVALID_STATUS: Status must be ACTIVE or SUSPENDED")
+	ErrConcurrencyLimit     = errors.New("CONCURRENCY_LIMIT_EXCEEDED: Environment concurrency exceeds the V1 maximum of 50")
 	ErrInvalidEnvironment   = errors.New("INVALID_ENVIRONMENT: Environment must be development, staging, or production")
 	ErrKeyExpired           = errors.New("API_KEY_EXPIRED: The provided API key has expired")
 	ErrKeyRevoked           = errors.New("API_KEY_REVOKED: The provided API key has been revoked")

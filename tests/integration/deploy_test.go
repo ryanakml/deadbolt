@@ -2254,7 +2254,7 @@ wait_for_tenant_route_edge_smoke staging.example.test
 }
 
 // TestRecurringBaseBackupAndRetention verifies Item 2:
-// take-base-backup.sh exists, is executable, performs base backup, enforces strict 14-backup retention,
+// take-base-backup.sh exists, is executable, performs base backup, verifies 30-day backup and WAL expiration,
 // fails closed if switched WAL is not visible, and executes backup readiness verification.
 func TestRecurringBaseBackupAndRetention(t *testing.T) {
 	scriptPath := "../../scripts/take-base-backup.sh"
@@ -2272,8 +2272,31 @@ func TestRecurringBaseBackupAndRetention(t *testing.T) {
 	}
 	scriptStr := string(content)
 
-	if !strings.Contains(scriptStr, "MAX_RETAINED_BASE_BACKUPS") || !strings.Contains(scriptStr, "14") {
-		t.Fatalf("expected take-base-backup.sh to enforce 14-backup retention")
+	if !strings.Contains(scriptStr, "BACKUP_RETENTION_DAYS=30") || !strings.Contains(scriptStr, "get-bucket-lifecycle-configuration") {
+		t.Fatalf("expected take-base-backup.sh to verify 30-day backup retention")
+	}
+	policy, err := os.ReadFile("../../deploy/backup-lifecycle.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lifecycle struct {
+		Rules []struct {
+			Status     string
+			Filter     struct{ Prefix string }
+			Expiration struct{ Days int }
+		}
+	}
+	if err := json.Unmarshal(policy, &lifecycle); err != nil {
+		t.Fatal(err)
+	}
+	expiry := map[string]int{}
+	for _, rule := range lifecycle.Rules {
+		if rule.Status == "Enabled" {
+			expiry[rule.Filter.Prefix] = rule.Expiration.Days
+		}
+	}
+	if expiry["postgres/basebackups/"] != 30 || expiry["postgres/wal/"] != 30 || len(expiry) != 2 {
+		t.Fatalf("unexpected backup lifecycle: %v", expiry)
 	}
 	if !strings.Contains(scriptStr, "pg_basebackup") {
 		t.Fatalf("expected take-base-backup.sh to execute pg_basebackup")
@@ -2464,16 +2487,23 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	_ = exec.Command("docker", "rm", "-f", sourceContainer).Run()
 
 	// Spin up source postgres container to produce base backup + WAL
+
+	archiveScript, err := filepath.Abs("../../scripts/archive-wal.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	startSourceCmd := exec.Command("docker", "run", "-d",
 		"--name", sourceContainer,
 		"-e", "POSTGRES_PASSWORD=testpass",
 		"-e", "POSTGRES_USER=deadbolt_admin",
 		"-e", "POSTGRES_DB=deadbolt_staging",
+		"-e", "DEADBOLT_WAL_ARCHIVE_DIR=/wal_archive",
+		"-v", archiveScript+":/test/archive-wal.sh:ro",
 		"-v", archiveDir+":/wal_archive",
 		"postgres:18-bookworm",
 		"-c", "wal_level=replica",
 		"-c", "archive_mode=on",
-		"-c", "archive_command=cp %p /wal_archive/%f && chmod 666 /wal_archive/%f",
+		"-c", "archive_command=/bin/bash /test/archive-wal.sh %p %f",
 	)
 	if out, err := startSourceCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to start source postgres container: %v, %s", err, string(out))
@@ -3265,16 +3295,22 @@ func TestDatabasePointInTimeRecoveryDrillRemoteS3(t *testing.T) {
 	localArchiveDir := t.TempDir()
 	_ = os.Chmod(localArchiveDir, 0777)
 
+	archiveScript, err := filepath.Abs("../../scripts/archive-wal.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	startSourceCmd := exec.Command("docker", "run", "-d",
 		"--name", sourceContainer,
 		"-e", "POSTGRES_PASSWORD=testpass",
 		"-e", "POSTGRES_USER=deadbolt_admin",
 		"-e", "POSTGRES_DB=deadbolt_staging",
+		"-e", "DEADBOLT_WAL_ARCHIVE_DIR=/wal_archive",
+		"-v", archiveScript+":/test/archive-wal.sh:ro",
 		"-v", localArchiveDir+":/wal_archive",
 		"postgres:18-bookworm",
 		"-c", "wal_level=replica",
 		"-c", "archive_mode=on",
-		"-c", "archive_command=cp %p /wal_archive/%f && chmod 666 /wal_archive/%f",
+		"-c", "archive_command=/bin/bash /test/archive-wal.sh %p %f",
 	)
 	if out, err := startSourceCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to start source postgres container: %v, %s", err, string(out))

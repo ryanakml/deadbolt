@@ -12,6 +12,7 @@ import (
 
 	"github.com/Ryanakml/Deadbolt/internal/artifacts"
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
@@ -1278,6 +1279,23 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 	}
 
 	err := e.pool.WithTenantTx(ctx, session.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
+		// Serialize admission before locking runs and their steps, then derive
+		// capacity from live leases while holding that admission row.
+		// The admission scope is always the worker's own environment:
+		// sessions are environment-bound, so cross-environment admission is
+		// never evaluated at the worker claim boundary.
+		var environmentID string
+		var maxConcurrency int
+		var projectDeletionMode *string
+		if err := tx.QueryRow(ctx, `SELECT environment_id::text,max_concurrency,project_deletion_mode FROM environment_admissions
+			WHERE environment_id=$1::uuid AND organization_id=$2::uuid FOR UPDATE`, session.EnvironmentID, session.OrganizationID).Scan(&environmentID, &maxConcurrency, &projectDeletionMode); err != nil {
+			return err
+		}
+		if projectDeletionMode != nil && *projectDeletionMode == tenant.ProjectDeletionCancel {
+			return nil
+		}
+		maxConcurrency = min(maxConcurrency, limits.ConcurrentAttempts)
+
 		var workerStatus string
 		var revokedAt *time.Time
 		var sessionExpiry, dbNow time.Time
@@ -1301,21 +1319,6 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 		}
 		if workerStatus != "ACTIVE" {
 			return nil
-		}
-
-		// Serialize admission before locking runs and their steps, then derive
-		// capacity from live leases while holding that admission row.
-		// The admission scope is always the worker's own environment:
-		// sessions are environment-bound, so cross-environment admission is
-		// never evaluated at the worker claim boundary.
-		var environmentID string
-		var maxConcurrency int = 10
-		if err := tx.QueryRow(ctx, `SELECT environment_id::text,max_concurrency FROM environment_admissions
-			WHERE environment_id=$1::uuid AND organization_id=$2::uuid FOR UPDATE`, session.EnvironmentID, session.OrganizationID).Scan(&environmentID, &maxConcurrency); err != nil {
-			return err
-		}
-		if maxConcurrency > 10 {
-			maxConcurrency = 10
 		}
 
 		// Reconcile expired leases and unstarted claims before evaluating capacity and ready steps

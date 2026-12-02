@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 )
@@ -27,7 +28,7 @@ import (
 // ("Active schedules per environment: 100"). A tenant may hold a lower
 // limit, but the hard cap can never be raised through an API payload, so
 // this constant is deliberately not configurable per request.
-const MaxActiveSchedulesPerEnvironment = 100
+const MaxActiveSchedulesPerEnvironment = limits.ActiveSchedules
 
 // Canonical schedule error codes, surfaced verbatim to operators and
 // mapped to stable API errors.

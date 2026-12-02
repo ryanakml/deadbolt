@@ -18,6 +18,7 @@ var (
 	ErrAdmissionDisabled           = errors.New("ADMISSION_DISABLED: System is in disaster recovery read-only mode; run admission is disabled")
 	ErrDispatchDisabled            = errors.New("DISPATCH_DISABLED: System is in disaster recovery mode; task dispatch is disabled")
 	ErrRecoveryControlsUnavailable = errors.New("RECOVERY_CONTROLS_UNAVAILABLE: System recovery controls are unreadable; admission and dispatch are denied fail-closed")
+	ErrDeletionReplayRequired      = errors.New("DELETION_REPLAY_REQUIRED: Restore must apply the project deletion journal")
 	ErrInvalidRecoveryMode         = errors.New("INVALID_RECOVERY_MODE: Unknown recovery mode")
 	ErrIncidentNotFound            = errors.New("INCIDENT_NOT_FOUND: Disaster recovery incident not found")
 	ErrInvalidTimeRange            = errors.New("INVALID_TIME_RANGE: Recovery point must be before or equal to incident time")
@@ -32,10 +33,12 @@ type Controls struct {
 }
 
 type PrepareRequest struct {
-	RecoveryPoint    time.Time `json:"recoveryPoint"`
-	IncidentAt       time.Time `json:"incidentAt"`
-	RPOGapRequestIDs []string  `json:"rpoGapRequestIds,omitempty"`
-	OperatorNotes    string    `json:"operatorNotes,omitempty"`
+	RecoveryPoint          time.Time `json:"recoveryPoint"`
+	IncidentAt             time.Time `json:"incidentAt"`
+	RPOGapRequestIDs       []string  `json:"rpoGapRequestIds,omitempty"`
+	OperatorNotes          string    `json:"operatorNotes,omitempty"`
+	RequireDeletionJournal bool
+	DeletionReplayDrill    bool
 }
 
 type IncidentReport struct {
@@ -75,7 +78,8 @@ type Manager struct {
 	// artifacts is the optional scoped artifact service used for restored
 	// artifact integrity verification (Blueprint §18.2/§27.3). When nil, any
 	// referenced READY artifact fails the integrity check closed.
-	artifacts *artifacts.Service
+	artifacts       *artifacts.Service
+	deletionJournal projectDeletionJournal
 }
 
 func NewManager(pool *storage.Pool) *Manager {
@@ -196,17 +200,25 @@ func (m *Manager) PrepareDisasterRecovery(ctx context.Context, req PrepareReques
 		return nil, ErrInvalidTimeRange
 	}
 
-	// 1. Disable admission, dispatch, and schedules; enter READ_ONLY mode.
-	_, err := m.pool.Exec(ctx, `INSERT INTO system_recovery_controls (id, mode, admission_enabled, dispatch_enabled, schedules_enabled, updated_at)
-		VALUES (1, 'READ_ONLY', FALSE, FALSE, FALSE, clock_timestamp())
+	// Block customer access until the independent deletion journal is applied.
+	replayRequired := req.RequireDeletionJournal || m.deletionJournal != nil
+	_, err := m.pool.Exec(ctx, `INSERT INTO system_recovery_controls
+		(id, mode, admission_enabled, dispatch_enabled, schedules_enabled, updated_at, deletion_replay_required)
+		VALUES (1, 'READ_ONLY', FALSE, FALSE, FALSE, clock_timestamp(), $1)
 		ON CONFLICT (id) DO UPDATE SET
 			mode = 'READ_ONLY',
 			admission_enabled = FALSE,
 			dispatch_enabled = FALSE,
 			schedules_enabled = FALSE,
-			updated_at = clock_timestamp()`)
+			deletion_replay_required = system_recovery_controls.deletion_replay_required OR EXCLUDED.deletion_replay_required,
+			updated_at = clock_timestamp()`, replayRequired)
 	if err != nil {
 		return nil, fmt.Errorf("set recovery controls to READ_ONLY: %w", err)
+	}
+	if replayRequired {
+		if err := m.reapplyProjectDeletions(ctx, req.DeletionReplayDrill); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. Revoke pre-disaster auth sessions (cluster-wide table without tenant RLS).
@@ -417,6 +429,12 @@ func (m *Manager) PrepareDisasterRecovery(ctx context.Context, req PrepareReques
 		return nil, fmt.Errorf("record disaster recovery incident: %w", err)
 	}
 
+	if replayRequired {
+		if _, err := m.pool.Exec(ctx, `UPDATE system_recovery_controls SET deletion_replay_required=false WHERE id=1`); err != nil {
+			return nil, fmt.Errorf("record completed deletion replay: %w", err)
+		}
+	}
+
 	return &IncidentReport{
 		ID:                         incidentID,
 		RecoveryPoint:              req.RecoveryPoint,
@@ -514,14 +532,17 @@ func (m *Manager) VerifyIntegrity(ctx context.Context) (*IntegrityReport, error)
 		Details: artifactDetails,
 	})
 
-	// 4. Deletion ledger review hook check (Blueprint §18.3 & §27.3)
-	var pendingDeletions int
-	_ = m.pool.QueryRow(ctx, `SELECT app.count_pending_deletions()`).Scan(&pendingDeletions)
-	report.PendingDeletionCount = pendingDeletions
+	// 4. The restore cannot open customer access while replay is incomplete.
+	var replayRequired bool
+	err = m.pool.QueryRow(ctx, `
+		SELECT deletion_replay_required, app.count_pending_deletions()
+		FROM system_recovery_controls WHERE id=1
+	`).Scan(&replayRequired, &report.PendingDeletionCount)
+	report.DeletionLedgerValid = err == nil && !replayRequired
 	report.Checks = append(report.Checks, IntegrityCheck{
-		Name:    "Deletion Ledger Review Hook",
-		Passed:  true,
-		Details: fmt.Sprintf("Pending deletion ledger entries to review/reapply before open customer access: %d", pendingDeletions),
+		Name:    "Deletion Ledger Replay",
+		Passed:  report.DeletionLedgerValid,
+		Details: fmt.Sprintf("Replay required: %t, pending deletion entries: %d", replayRequired, report.PendingDeletionCount),
 	})
 
 	report.OverallPassed = report.SchemaValid && report.TenantIsolationValid && report.ArtifactsValid && report.DeletionLedgerValid
@@ -672,11 +693,14 @@ func (m *Manager) GradualResume(ctx context.Context, targetMode string) (*Contro
 		    dispatch_enabled = $3,
 		    schedules_enabled = $4,
 		    updated_at = clock_timestamp()
-		WHERE id = 1
+		WHERE id = 1 AND ($1 = 'READ_ONLY' OR NOT deletion_replay_required)
 		RETURNING mode, admission_enabled, dispatch_enabled, schedules_enabled, updated_at`,
 		targetMode, admissionEnabled, dispatchEnabled, schedulesEnabled).Scan(
 		&c.Mode, &c.AdmissionEnabled, &c.DispatchEnabled, &c.SchedulesEnabled, &c.UpdatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrDeletionReplayRequired
+	}
 	if err != nil {
 		return nil, fmt.Errorf("update recovery controls: %w", err)
 	}

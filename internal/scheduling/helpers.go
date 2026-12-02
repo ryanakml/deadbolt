@@ -7,17 +7,19 @@ import (
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/tenant"
 )
 
-// acquireAdmissionLock takes the environment admission advisory lock that
-// §17 requires the scheduler to hold before the schedule lock. Every
-// schedule mutation and every occurrence evaluation that can create a run
-// takes it first, so the environment -> schedule -> run order is never
-// inverted and the active-schedule cap and the create-run rate cap are
-// decided under the same serialization point.
+// acquireAdmissionLock takes the environment row before the schedule, as
+// required by §17. Project deletion uses the same row before pausing schedules.
 func acquireAdmissionLock(ctx context.Context, tx storage.Tx, envID string) error {
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, envID+":SCHEDULE_ADMISSION"); err != nil {
+	var deletionMode *string
+	if err := tx.QueryRow(ctx, `SELECT project_deletion_mode
+		FROM environment_admissions WHERE environment_id=$1::uuid FOR UPDATE`, envID).Scan(&deletionMode); err != nil {
 		return err
+	}
+	if deletionMode != nil {
+		return tenant.ErrProjectDeleting
 	}
 	return nil
 }

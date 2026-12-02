@@ -120,10 +120,13 @@ func (h *HTTPHandler) RegisterRoutes(mux *http.ServeMux) {
 	// Projects
 	register("GET /projects", h.RequireAuth(h.RequireOrgScope(CapOrgRead, h.HandleListProjects)))
 	register("POST /projects", h.RequireAuth(h.RequireOrgScope(CapAdminProject, h.HandleCreateProject)))
+	register("POST /projects/{projectId}/deletion", h.RequireAuth(h.RequireOrgScope(CapOrgDelete, h.HandleRequestProjectDeletion)))
 
 	// Environments
 	register("GET /projects/{projectId}/environments", h.RequireAuth(h.RequireOrgScope(CapOrgRead, h.HandleListEnvironments)))
 	register("POST /projects/{projectId}/environments", h.RequireAuth(h.RequireOrgScope(CapAdminProject, h.HandleCreateEnvironment)))
+
+	register("GET /environments/{envId}/usage", h.RequireAuth(h.RequireOrgScope(CapOrgRead, h.HandleGetEnvironmentUsage)))
 
 	// API Keys
 	register("POST /environments/{envId}/api-keys", h.RequireAuth(h.RequireOrgScope(CapAdminKey, h.HandleCreateAPIKey)))
@@ -859,6 +862,14 @@ func (h *HTTPHandler) HandleCreateEnvironment(w http.ResponseWriter, r *http.Req
 
 	env, err := h.service.CreateEnvironment(r.Context(), caller.OrganizationID, projectID, req.Name, req.MaxConcurrency)
 	if err != nil {
+		if errors.Is(err, ErrProjectDeleting) {
+			writeJSONError(w, r, http.StatusConflict, "PROJECT_DELETING", err.Error())
+			return
+		}
+		if errors.Is(err, ErrConcurrencyLimit) {
+			writeJSONError(w, r, http.StatusBadRequest, "CONCURRENCY_LIMIT_EXCEEDED", err.Error())
+			return
+		}
 		if errors.Is(err, ErrInvalidEnvironment) {
 			writeJSONError(w, r, http.StatusBadRequest, "INVALID_ENVIRONMENT", err.Error())
 			return
@@ -923,6 +934,10 @@ func (h *HTTPHandler) HandleCreateAPIKey(w http.ResponseWriter, r *http.Request)
 
 	key, err := h.service.CreateAPIKey(r.Context(), caller.OrganizationID, envID, req.Capabilities, req.ExpiryDays, creatorCaps, audit)
 	if err != nil {
+		if errors.Is(err, ErrProjectDeleting) {
+			writeJSONError(w, r, http.StatusConflict, "PROJECT_DELETING", err.Error())
+			return
+		}
 		if errors.Is(err, ErrCapabilityElevation) {
 			writeJSONError(w, r, http.StatusForbidden, "CAPABILITY_ELEVATION_FORBIDDEN", err.Error())
 			return
@@ -1004,6 +1019,10 @@ func (h *HTTPHandler) HandleRotateAPIKey(w http.ResponseWriter, r *http.Request)
 
 	key, err := h.service.RotateAPIKey(r.Context(), caller.OrganizationID, keyID, req.ExpiryDays, callerCaps, callerEnvID, audit)
 	if err != nil {
+		if errors.Is(err, ErrProjectDeleting) {
+			writeJSONError(w, r, http.StatusConflict, "PROJECT_DELETING", err.Error())
+			return
+		}
 		if errors.Is(err, ErrCapabilityElevation) {
 			writeJSONError(w, r, http.StatusForbidden, "CAPABILITY_ELEVATION_FORBIDDEN", err.Error())
 			return

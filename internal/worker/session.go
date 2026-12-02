@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 var (
@@ -29,7 +31,7 @@ var (
 	ErrSessionQuotaExceeded  = errors.New("SESSION_QUOTA_EXCEEDED: Environment has reached the worker session limit")
 )
 
-const MaxInlinePayloadBytes = 256 << 10
+const MaxInlinePayloadBytes = limits.InlinePayloadBytes
 
 const (
 	SessionTTL         = 15 * time.Minute
@@ -39,7 +41,7 @@ const (
 	DefaultPollTimeout = 20 * time.Second
 	DefaultSlots       = 2
 	DrainGracePeriod   = 60 * time.Second
-	MaxWorkerSessions  = 10
+	MaxWorkerSessions  = limits.WorkerSessions
 )
 
 // WorkerSessionContext contains authoritative scope derived from an authenticated session.

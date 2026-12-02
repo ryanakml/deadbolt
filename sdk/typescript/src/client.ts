@@ -133,6 +133,7 @@ export interface RunStep {
 
 export interface RunSnapshot extends Run {
   readonly lastEventSequence: number;
+  readonly payloadExpired?: boolean;
   readonly steps: readonly RunStep[];
   readonly output?: JSONValue;
   readonly error?: ErrorEnvelope;

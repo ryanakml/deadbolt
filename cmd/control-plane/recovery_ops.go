@@ -23,17 +23,25 @@ import (
 // under the same host-operator trust as --migrate and never accepts tenant
 // credentials, so one organization can never freeze the platform (INV-01).
 func runRecoveryPrepare(logger *log.Logger, recoveryPoint, incidentAt time.Time, rpoGapIDs []string, operatorNotes string) error {
-	mgr, _, cleanup, err := openRecoveryManager(logger)
+	mgr, pool, cleanup, err := openRecoveryManager(logger)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
+	if cfg, ok := artifacts.ConfigFromEnv(); ok {
+		store := artifacts.NewS3Store(cfg)
+		mgr.SetArtifacts(artifacts.NewService(pool, store))
+		mgr.SetProjectDeletionJournal(store)
+	}
+
 	report, err := mgr.PrepareDisasterRecovery(context.Background(), recovery.PrepareRequest{
-		RecoveryPoint:    recoveryPoint,
-		IncidentAt:       incidentAt,
-		RPOGapRequestIDs: rpoGapIDs,
-		OperatorNotes:    operatorNotes,
+		RecoveryPoint:          recoveryPoint,
+		IncidentAt:             incidentAt,
+		RPOGapRequestIDs:       rpoGapIDs,
+		OperatorNotes:          operatorNotes,
+		RequireDeletionJournal: !strings.EqualFold(strings.TrimSpace(os.Getenv("RUNTIME_MODE")), auth.ModeLocal),
+		DeletionReplayDrill:    os.Getenv("DEADBOLT_RECOVERY_DRILL") == "true",
 	})
 	if err != nil {
 		return fmt.Errorf("disaster recovery preparation failed: %w", err)

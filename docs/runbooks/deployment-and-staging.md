@@ -143,7 +143,7 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
      1b. **Fresh-Host First Deploy Detection**:
    - Checks for the durable bootstrap marker `/opt/deadbolt/releases/bootstrap_complete`.
    - If missing (uninitialized host), automatically activates `--bootstrap` mode and delegates to `scripts/bootstrap-staging-cluster.sh`.
-   - Initializes PostgreSQL and NATS on `deadbolt_staging_net`, takes the first verified base backup, verifies backup readiness, installs the 14-day retention backup cron, and records the durable bootstrap marker only on complete success.
+   - Initializes PostgreSQL and NATS on `deadbolt_staging_net`, takes the first verified base backup, verifies backup readiness, installs the 30-day retention backup cron, and records the durable bootstrap marker only on complete success.
 2. **Backup & Headroom Pre-flight Checks**:
    - Validates memory (≥1024 MiB) and disk (≥4096 MiB).
    - Verifies FlowDesk co-tenant containers are running and untouched.

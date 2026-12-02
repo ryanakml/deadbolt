@@ -56,6 +56,7 @@ type AttemptSummaryDTO struct {
 
 type RunSnapshotDTO struct {
 	RunDTO
+	PayloadExpired      bool                    `json:"payloadExpired,omitempty"`
 	LastEventSequence   int64                   `json:"lastEventSequence"`
 	Steps               []RunStepDTO            `json:"steps"`
 	ReconciliationCases []ReconciliationCaseDTO `json:"reconciliationCases"`

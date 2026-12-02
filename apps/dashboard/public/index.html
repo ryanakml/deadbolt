@@ -255,6 +255,44 @@
           role="alert"
         ></div>
 
+        <section class="settings-section" aria-labelledby="usage-heading">
+          <div class="panel-header">
+            <h3 id="usage-heading">Environment Usage</h3>
+          </div>
+          <div id="environment-usage" aria-live="polite"></div>
+        </section>
+
+        <section
+          id="project-deletion"
+          class="settings-section hidden"
+          aria-labelledby="project-deletion-heading"
+        >
+          <h3 id="project-deletion-heading">Delete a project</h3>
+          <form id="project-deletion-form">
+            <label for="project-deletion-project">Project</label>
+            <select id="project-deletion-project" required></select>
+            <label for="project-deletion-mode">Active runs</label>
+            <select id="project-deletion-mode" required>
+              <option value="">Choose what happens to active runs</option>
+              <option value="WAIT">Wait for active runs to finish</option>
+              <option value="CANCEL">Request cancellation now</option>
+            </select>
+            <p class="text-muted">
+              Deletion stops new runs and schedules and revokes API keys.
+              Waiting runs are cancelled one hour before the seven-day purge
+              deadline. Backup copies expire after 30 days.
+            </p>
+            <label
+              ><input id="project-deletion-confirm" type="checkbox" required />
+              Confirm permanent deletion of the selected project</label
+            >
+            <button type="submit" class="danger-btn">
+              Request project deletion
+            </button>
+          </form>
+          <p id="project-deletion-status" role="status" aria-live="polite"></p>
+        </section>
+
         <div class="settings-section">
           <div class="panel-header">
             <h3>Team Members</h3>
