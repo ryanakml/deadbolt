@@ -13,6 +13,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/config-permissions.sh
 source "${SCRIPT_DIR}/lib/config-permissions.sh"
+# shellcheck source=lib/staging-webhook-key.sh
+source "${SCRIPT_DIR}/lib/staging-webhook-key.sh"
 # shellcheck source=lib/edge-smoke.sh
 source "${SCRIPT_DIR}/lib/edge-smoke.sh"
 # shellcheck source=lib/edge-smoke-rollback.sh
@@ -55,6 +57,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   DEADBOLT_OIDC_ISSUER="https://mock-issuer.com" \
   DEADBOLT_OIDC_CLIENT_ID="mock_client_id" \
   DEADBOLT_OIDC_CLIENT_SECRET="mock_client_secret" \
+  DEADBOLT_WEBHOOK_ENCRYPTION_KEY="$(printf '%064d' 0)" \
   DEADBOLT_OIDC_CLI_CLIENT_ID="mock_cli_client_id" \
   DEADBOLT_STAGING_DOMAIN="staging.deadbolt.cloud" \
   docker compose -f "$COMPOSE_FILE" --profile slot-blue --profile slot-green config --quiet || { err "Staging Compose validation failed"; exit 1; }
@@ -106,13 +109,18 @@ fi
 export DEADBOLT_POSTGRES_IMAGE
 
 # 2. Strict validation of required staging variables (no invented domain or default passwords)
-for var in DEADBOLT_STAGING_DOMAIN DATABASE_URL SYSTEM_DATABASE_URL DEADBOLT_DB_ADMIN_PASSWORD DEADBOLT_MIGRATOR_PASSWORD DEADBOLT_RUNTIME_PASSWORD DEADBOLT_SYSTEM_PASSWORD DEADBOLT_OIDC_ISSUER DEADBOLT_OIDC_CLIENT_ID DEADBOLT_OIDC_CLIENT_SECRET DEADBOLT_OIDC_CLI_CLIENT_ID DEADBOLT_POSTGRES_IMAGE; do
+for var in DEADBOLT_STAGING_DOMAIN DATABASE_URL SYSTEM_DATABASE_URL DEADBOLT_DB_ADMIN_PASSWORD DEADBOLT_MIGRATOR_PASSWORD DEADBOLT_RUNTIME_PASSWORD DEADBOLT_SYSTEM_PASSWORD DEADBOLT_OIDC_ISSUER DEADBOLT_OIDC_CLIENT_ID DEADBOLT_OIDC_CLIENT_SECRET DEADBOLT_OIDC_CLI_CLIENT_ID DEADBOLT_WEBHOOK_ENCRYPTION_KEY DEADBOLT_POSTGRES_IMAGE; do
   if [[ -z "${!var:-}" ]]; then
     err "Required configuration variable $var is missing or empty!"
     err "Configure in $CONFIG_FILE or via environment. Rollback cannot proceed without valid staging configuration."
     exit 1
   fi
 done
+
+if ! validate_staging_webhook_key; then
+  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters. Configure in $CONFIG_FILE or via environment."
+  exit 1
+fi
 
 # 3. Check recorded previous release
 if [[ ! -f "$PREVIOUS_RELEASE_FILE" ]]; then
@@ -127,6 +135,11 @@ if [[ -z "$PREV_IMAGE" ]]; then
 fi
 if [[ ! "$PREV_IMAGE" =~ ^.+@sha256:[a-f0-9]{64}$ ]]; then
   err "Previous release must be an immutable control-plane reference (@sha256:...)."
+  exit 1
+fi
+
+if ! check_running_staging_webhook_keys; then
+  err "Cannot prove every running staging control plane uses the configured webhook key. Follow the offline webhook key rewrap procedure."
   exit 1
 fi
 

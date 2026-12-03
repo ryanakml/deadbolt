@@ -54,6 +54,9 @@ func main() {
 func run() error {
 	logger := log.New(os.Stdout, "[DEADBOLT_CONTROL_PLANE] ", log.LstdFlags|log.Lmsgprefix)
 
+	verifyWebhookKey := flag.Bool("verify-webhook-encryption-key", false, "Verify persisted webhook secrets with the configured wrapping key and exit")
+	rewrapWebhookKey := flag.Bool("rewrap-webhook-encryption-key", false, "Re-encrypt persisted webhook secrets with the configured wrapping key during offline maintenance and exit")
+	legacyWebhookKey := flag.Bool("from-legacy-webhook-key", false, "Use the former implicit key as the rewrap source")
 	migrateFlag := flag.Bool("migrate", false, "Run database schema migrations and exit")
 	prepareRecoveryFlag := flag.Bool("prepare-disaster-recovery", false, "Prepare disaster recovery holds with operator database authority and exit (Blueprint §27.3)")
 	verifyRecoveryFlag := flag.Bool("verify-recovery-integrity", false, "Verify recovery integrity with operator database authority and exit")
@@ -66,6 +69,13 @@ func run() error {
 	operatorNotesFlag := flag.String("operator-notes", os.Getenv("DEADBOLT_OPERATOR_NOTES"), "Operator notes recorded on the incident")
 	resumeModeFlag := flag.String("resume-mode", os.Getenv("DEADBOLT_RESUME_MODE"), "Target mode for --resume-recovery: READ_ONLY, RESUMING, or ACTIVE")
 	flag.Parse()
+
+	if (*verifyWebhookKey && *rewrapWebhookKey) || (*legacyWebhookKey && !*rewrapWebhookKey) {
+		return errors.New("select one webhook key operation; --from-legacy-webhook-key requires --rewrap-webhook-encryption-key")
+	}
+	if *verifyWebhookKey || *rewrapWebhookKey {
+		return runWebhookKeyOperation(logger, *rewrapWebhookKey, *legacyWebhookKey)
+	}
 
 	if *migrateFlag || os.Getenv("DEADBOLT_RUN_MIGRATIONS") == "true" {
 		return runMigrations(logger)
@@ -190,6 +200,12 @@ func run() error {
 	if dbURL == "" && runtimeMode == auth.ModeHosted {
 		return errors.New("DATABASE_URL is required in hosted mode\n" +
 			"Remediation: Configure DATABASE_URL=postgres://<user>:<password>@<host>:<port>/<dbname>?sslmode=...")
+	}
+
+	if runtimeMode == auth.ModeHosted {
+		if _, err := webhooks.ConfiguredMasterKey(); err != nil {
+			return fmt.Errorf("hosted mode requires DEADBOLT_WEBHOOK_ENCRYPTION_KEY: %w", err)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

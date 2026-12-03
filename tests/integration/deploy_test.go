@@ -660,8 +660,15 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=s",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock_cli_client_id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("0", 64),
 		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee",
 	}
+	cmdMissingKey := exec.Command("/bin/bash", "../../scripts/rollback-staging.sh")
+	cmdMissingKey.Env = append(append([]string(nil), cmdWithConfig.Env...), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=")
+	if out, err := cmdMissingKey.CombinedOutput(); err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY is missing") {
+		t.Fatalf("expected rollback preflight to reject an empty webhook key: %v\n%s", err, out)
+	}
+
 	out, err := cmdWithConfig.CombinedOutput()
 	outputStr := string(out)
 
@@ -670,6 +677,97 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 	}
 	if !strings.Contains(outputStr, "No previous release recorded") {
 		t.Fatalf("expected 'No previous release recorded' error message, got: %s", outputStr)
+	}
+}
+
+func TestStagingWebhookKeyFormatPreflight(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "staging.env")
+	if err := os.WriteFile(config, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fixtureEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"DEADBOLT_CONFIG_FILE=" + config,
+		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
+		"DATABASE_URL=postgres://deadbolt_runtime:runtime@localhost:5432/mock",
+		"MIGRATOR_DATABASE_URL=postgres://deadbolt_migrator:migrator@localhost:5432/mock",
+		"SYSTEM_DATABASE_URL=postgres://deadbolt_system:system@localhost:5432/mock",
+		"DEADBOLT_DB_ADMIN_PASSWORD=admin",
+		"DEADBOLT_MIGRATOR_PASSWORD=migrator",
+		"DEADBOLT_RUNTIME_PASSWORD=runtime",
+		"DEADBOLT_SYSTEM_PASSWORD=system",
+		"DEADBOLT_OIDC_ISSUER=https://mock-issuer.example",
+		"DEADBOLT_OIDC_CLIENT_ID=mock-client",
+		"DEADBOLT_OIDC_CLIENT_SECRET=mock-secret",
+		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli",
+		"DEADBOLT_STORAGE_S3_BUCKET=mock-bucket",
+		"DEADBOLT_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:" + strings.Repeat("1", 64),
+		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:" + strings.Repeat("2", 64),
+	}
+
+	for _, name := range []string{"deploy-staging", "bootstrap-staging-cluster", "rollback-staging"} {
+		t.Run(name, func(t *testing.T) {
+			for _, invalid := range []string{strings.Repeat("A", 63), strings.Repeat("z", 64), strings.Repeat("é", 32)} {
+				cmd := exec.Command("/bin/bash", "../../scripts/"+name+".sh")
+				cmd.Env = append(fixtureEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+invalid)
+				out, err := cmd.CombinedOutput()
+				if err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters") {
+					t.Fatalf("expected malformed key to fail in preflight: %v\n%s", err, out)
+				}
+				if strings.Contains(string(out), invalid) {
+					t.Fatal("preflight leaked the supplied key")
+				}
+			}
+		})
+	}
+
+	for _, valid := range []string{strings.Repeat("z", 32), strings.Repeat("é", 16), strings.Repeat("Af", 32)} {
+		cmd := exec.Command("/bin/bash", "-c", "source ../../scripts/lib/staging-webhook-key.sh; validate_staging_webhook_key")
+		cmd.Env = []string{"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + valid}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("expected valid key format to pass: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestRunningStagingSlotsRequireCompatibleWebhookKey(t *testing.T) {
+	const fixture = `
+source ../../scripts/lib/staging-webhook-key.sh
+docker() {
+  case "$1" in
+    ps)
+      if [[ "$FIXTURE_MODE" == unavailable ]]; then return 1; fi
+      printf '%s\n' unrelated-container
+      if [[ "$FIXTURE_MODE" != stopped ]]; then
+        printf '%s\n' deadbolt-staging-control-plane-blue deadbolt-staging-control-plane-green
+      fi
+      ;;
+    inspect)
+      if [[ "$4" == deadbolt-staging-control-plane-blue ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$4" != deadbolt-staging-control-plane-green ]]; then
+        return 1
+      elif [[ "$FIXTURE_MODE" == mismatch ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s\n.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$FIXTURE_MODE" == compatible ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      fi
+      ;;
+  esac
+}
+check_running_staging_webhook_keys
+`
+	for _, mode := range []string{"compatible", "stopped", "implicit", "mismatch", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command("/bin/bash", "-c", fixture)
+			cmd.Env = []string{"FIXTURE_MODE=" + mode, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("a", 32)}
+			output, err := cmd.CombinedOutput()
+			wantPass := mode == "compatible" || mode == "stopped"
+			if (err == nil) != wantPass || len(output) != 0 {
+				t.Fatalf("unexpected running-slot check result: %v, output length=%d", err, len(output))
+			}
+		})
 	}
 }
 
@@ -1353,6 +1451,7 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	out, err := cmd.CombinedOutput()
@@ -1361,11 +1460,9 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 	}
 }
 
-// TestStagingSlotsReceiveCLIOIDCClientID proves both staging control-plane
-// slots receive DEADBOLT_OIDC_CLI_CLIENT_ID (the public CLI PKCE client,
-// distinct from the browser BFF client) and that Compose fails closed when
-// it is missing, so hosted CLI login can never deploy against slots without it.
-func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
+// TestStagingSlotsReceiveRequiredConfig verifies that both slots require the
+// public CLI PKCE client and the webhook encryption key before rollout.
+func TestStagingSlotsReceiveRequiredConfig(t *testing.T) {
 	composeBytes, err := os.ReadFile("../../deploy/compose/docker-compose.staging.yml")
 	if err != nil {
 		t.Fatalf("failed to read staging compose: %v", err)
@@ -1397,20 +1494,28 @@ func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
 		return string(out), err
 	}
 
-	// Missing CLI client ID must fail closed before an incomplete deployment starts.
-	if out, err := composeConfig(); err == nil {
+	key := strings.Repeat("0", 64)
+	keyEnv := "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + key
+	clientEnv := "DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id"
+	if out, err := composeConfig(keyEnv, "DEADBOLT_OIDC_CLI_CLIENT_ID="); err == nil {
 		t.Fatalf("expected staging Compose config to fail without DEADBOLT_OIDC_CLI_CLIENT_ID, succeeded:\n%s", out)
 	} else if !strings.Contains(out, "DEADBOLT_OIDC_CLI_CLIENT_ID") {
 		t.Fatalf("expected missing-variable error to name DEADBOLT_OIDC_CLI_CLIENT_ID, got:\n%s", out)
 	}
 
-	// Provided CLI client ID must reach both rendered slots.
-	rendered, err := composeConfig("DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id")
+	if out, err := composeConfig(clientEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="); err == nil || !strings.Contains(out, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY") {
+		t.Fatalf("expected staging Compose to reject an empty webhook key: %v\n%s", err, out)
+	}
+
+	rendered, err := composeConfig(clientEnv, keyEnv)
 	if err != nil {
 		t.Fatalf("expected staging Compose config with CLI client ID to succeed: %v\n%s", err, rendered)
 	}
 	if got := strings.Count(rendered, "DEADBOLT_OIDC_CLI_CLIENT_ID: mock-cli-client-id"); got != 2 {
 		t.Fatalf("expected rendered CLI client ID in both slots, found %d occurrence(s)", got)
+	}
+	if got := strings.Count(rendered, `DEADBOLT_WEBHOOK_ENCRYPTION_KEY: "`+key+`"`); got != 2 {
+		t.Fatalf("expected rendered webhook key in both slots, found %d occurrence(s)", got)
 	}
 }
 
@@ -2014,6 +2119,7 @@ func TestRollbackStagingImmutableEdgeSafety(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {

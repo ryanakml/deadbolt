@@ -159,6 +159,7 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
      ```
    - Schema changes must be backward-compatible (additive only).
 5. **Candidate Launch into Inactive Slot**:
+   - The candidate image verifies all persisted webhook ciphertext with the configured wrapping key before launch. Every running slot must use the same configured key.
    - Identifies active slot from `/opt/deadbolt/releases/active_slot` (e.g. `blue` on port 8088).
    - Starts candidate in alternate slot (e.g. `green` on port 8089). Active instance continues serving traffic uninterrupted.
 6. **Pre-Traffic Readiness Gating**:
@@ -193,6 +194,36 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
     - Confirms `/opt/deadbolt/releases/bootstrap_complete` is recorded.
 
 ---
+
+### Webhook wrapping key migration
+
+Keep one `DEADBOLT_WEBHOOK_ENCRYPTION_KEY` value across serving slots and normal binary rollbacks. The deployment script checks both running slots before rollout and uses the candidate image to read every current and previous signing-secret ciphertext before starting the candidate. The check includes disabled endpoints. An incompatible value, a failed inventory, or a running slot with a different or implicit key stops promotion.
+
+Use the following maintenance procedure for a cluster that used the former implicit development key, or for an intentional change to the wrapping key. This change preserves the signing secret that the receiver already uses.
+
+1. Schedule a maintenance window. Pause deployment and rollback jobs. Close Deadbolt ingress and stop both Deadbolt control-plane slots, including their webhook dispatchers. Leave PostgreSQL running and verify that the database backup is recoverable. Confirm both slots remain stopped until rewrap and verification succeed.
+2. Provision the new wrapping key through the approved secret store and protected host configuration. Export `DEADBOLT_WEBHOOK_ENCRYPTION_KEY` and `MIGRATOR_DATABASE_URL` from the protected configuration used for the target database. Set `CANDIDATE_DIGEST` to the reviewed immutable image digest.
+3. Rewrap from the former implicit key. If the database used a previous **explicit** key, export it privately as `DEADBOLT_PREVIOUS_WEBHOOK_ENCRYPTION_KEY` and use `-e DEADBOLT_PREVIOUS_WEBHOOK_ENCRYPTION_KEY` before the image argument instead of the `--from-legacy-webhook-key` flag. Use one source per invocation.
+
+   ```bash
+   docker run --rm --network deadbolt_staging_net \
+     -e MIGRATOR_DATABASE_URL -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+     "$CANDIDATE_DIGEST" --rewrap-webhook-encryption-key --from-legacy-webhook-key
+   ```
+
+   The command aborts the entire transaction if either ciphertext cannot be read with the new or source key. Repeat the command safely after a successful commit if necessary. Keep ingress closed on failure and resolve the key or restore issue before resuming.
+
+4. Verify with the destination key alone before starting either slot.
+
+   ```bash
+   docker run --rm --network deadbolt_staging_net \
+     -e MIGRATOR_DATABASE_URL -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+     "$CANDIDATE_DIGEST" --verify-webhook-encryption-key
+   ```
+
+   Record the image digest, successful verifier exit, and endpoint count. Keep keys, plaintext secrets, and ciphertext out of the evidence. Proceed with promotion only after verification succeeds. Keep the new key in both slots during binary rollback. Preserve prior key access through the protected backup recovery process for snapshots made before rewrap.
+
+5. After reopening ingress, record a signed canary delivery accepted by its receiver. Notify webhook owners to rotate their **signing** secrets through the normal overlap procedure if exposure of the prior wrapping key compromised those secrets.
 
 ## 5. Rollback Procedure
 

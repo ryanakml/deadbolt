@@ -9,6 +9,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/config-permissions.sh
 source "${SCRIPT_DIR}/lib/config-permissions.sh"
+# shellcheck source=lib/staging-webhook-key.sh
+source "${SCRIPT_DIR}/lib/staging-webhook-key.sh"
 # shellcheck source=lib/edge-smoke-rollback.sh
 source "${SCRIPT_DIR}/lib/edge-smoke-rollback.sh"
 # shellcheck source=lib/edge-smoke.sh
@@ -57,6 +59,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   DEADBOLT_OIDC_ISSUER="https://mock-issuer.com" \
   DEADBOLT_OIDC_CLIENT_ID="mock_client_id" \
   DEADBOLT_OIDC_CLIENT_SECRET="mock_client_secret" \
+  DEADBOLT_WEBHOOK_ENCRYPTION_KEY="$(printf '%064d' 0)" \
   DEADBOLT_OIDC_CLI_CLIENT_ID="mock_cli_client_id" \
   DEADBOLT_STAGING_DOMAIN="staging.deadbolt.cloud" \
   docker compose -f "$COMPOSE_FILE" --profile slot-blue --profile slot-green config --quiet || { err "Staging Compose validation failed"; exit 1; }
@@ -129,13 +132,23 @@ elif [[ -z "${DEADBOLT_POSTGRES_IMAGE:-}" && -f "$POSTGRES_IMAGE_FILE" ]]; then
 fi
 
 # Validate required variables (zero repository-known defaults allowed in hosted staging)
-for var in DEADBOLT_STAGING_DOMAIN DATABASE_URL MIGRATOR_DATABASE_URL SYSTEM_DATABASE_URL DEADBOLT_DB_ADMIN_PASSWORD DEADBOLT_MIGRATOR_PASSWORD DEADBOLT_RUNTIME_PASSWORD DEADBOLT_SYSTEM_PASSWORD DEADBOLT_OIDC_ISSUER DEADBOLT_OIDC_CLIENT_ID DEADBOLT_OIDC_CLIENT_SECRET DEADBOLT_OIDC_CLI_CLIENT_ID DEADBOLT_STORAGE_S3_BUCKET; do
+for var in DEADBOLT_STAGING_DOMAIN DATABASE_URL MIGRATOR_DATABASE_URL SYSTEM_DATABASE_URL DEADBOLT_DB_ADMIN_PASSWORD DEADBOLT_MIGRATOR_PASSWORD DEADBOLT_RUNTIME_PASSWORD DEADBOLT_SYSTEM_PASSWORD DEADBOLT_OIDC_ISSUER DEADBOLT_OIDC_CLIENT_ID DEADBOLT_OIDC_CLIENT_SECRET DEADBOLT_OIDC_CLI_CLIENT_ID DEADBOLT_WEBHOOK_ENCRYPTION_KEY DEADBOLT_STORAGE_S3_BUCKET; do
   if [[ -z "${!var:-}" ]]; then
     err "Required configuration variable $var is missing or empty!"
     err "Configure in $CONFIG_FILE or via environment. Zero default passwords permitted."
     exit 1
   fi
 done
+
+if ! validate_staging_webhook_key; then
+  err "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters. Configure in $CONFIG_FILE or via environment."
+  exit 1
+fi
+
+if ! check_running_staging_webhook_keys; then
+  err "Cannot prove every running staging control plane uses the configured webhook key. Follow the offline webhook key rewrap procedure."
+  exit 1
+fi
 
 # Validate database connection URL against expected username and password
 # Handles URL-encoding (e.g. %40, %21, %23) cleanly
@@ -302,6 +315,18 @@ docker run --rm \
   -e MIGRATOR_DATABASE_URL="$MIGRATOR_DATABASE_URL" \
   -e DEADBOLT_MIGRATIONS_DIR="/migrations" \
   "$CANDIDATE_DIGEST" --migrate
+
+# Use the candidate itself to verify every persisted webhook ciphertext before it can dispatch.
+log "Verifying persisted webhook encryption before candidate launch..."
+export MIGRATOR_DATABASE_URL DEADBOLT_WEBHOOK_ENCRYPTION_KEY
+if ! docker run --rm \
+  --network deadbolt_staging_net \
+  -e MIGRATOR_DATABASE_URL \
+  -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+  "$CANDIDATE_DIGEST" --verify-webhook-encryption-key; then
+  err "Webhook encryption compatibility check failed. See docs/runbooks/deployment-and-staging.md."
+  exit 1
+fi
 
 # 6. Blue-Green Slot Selection. A missing state file is a first deployment, not proof blue is live.
 mkdir -p "$RELEASE_DIR"

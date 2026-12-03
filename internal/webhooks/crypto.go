@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -25,20 +26,46 @@ var (
 	ErrSignatureMismatch = errors.New("webhook signature does not match expected HMAC")
 )
 
-// DefaultMasterKey returns the 32-byte master key configured via environment,
-// or a deterministic fallback key for testing/local-dev.
-func DefaultMasterKey() []byte {
-	k := os.Getenv("DEADBOLT_WEBHOOK_ENCRYPTION_KEY")
+// ConfiguredMasterKey returns the explicit signing-secret encryption key.
+// Hosted startup must reject missing or invalid configuration.
+func ConfiguredMasterKey() ([]byte, error) {
+	key, err := ParseMasterKey(os.Getenv("DEADBOLT_WEBHOOK_ENCRYPTION_KEY"))
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(key, LegacyMasterKey()) {
+		return nil, errors.New("the legacy development key cannot be used as an explicit hosted key")
+	}
+	return key, nil
+}
+
+// ParseMasterKey decodes an explicit AES-256 wrapping key.
+func ParseMasterKey(k string) ([]byte, error) {
 	if len(k) == 64 {
 		// Hex encoded 32 bytes
 		if b, err := hex.DecodeString(k); err == nil && len(b) == 32 {
-			return b
+			return b, nil
 		}
 	}
 	if len(k) == 32 {
-		return []byte(k)
+		return []byte(k), nil
 	}
-	// Deterministic fallback for dev/testing
+	return nil, ErrInvalidMasterKey
+}
+
+// DefaultMasterKey keeps a deterministic fallback for local development and tests.
+// The hosted binary validates the explicit key before binding any listener.
+func DefaultMasterKey() []byte {
+	if key, err := ConfiguredMasterKey(); err == nil {
+		return key
+	}
+
+	return LegacyMasterKey()
+}
+
+// LegacyMasterKey is the former implicit key. Hosted operators may use it
+// as a rewrap source while migrating existing ciphertext offline.
+func LegacyMasterKey() []byte {
 	h := sha256.Sum256([]byte("deadbolt-default-webhook-master-key-seed"))
 	return h[:]
 }
