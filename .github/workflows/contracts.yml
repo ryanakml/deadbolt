@@ -116,7 +116,7 @@ jobs:
           docker compose -f deploy/compose/docker-compose.yml --profile telemetry config --quiet
           docker compose -f deploy/compose/docker-compose.yml --profile fault config --quiet
           DEADBOLT_CONTROL_PLANE_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee docker compose -f deploy/compose/standalone-compose.yaml config --quiet
-          DEADBOLT_DB_ADMIN_PASSWORD=mock_admin DEADBOLT_MIGRATOR_PASSWORD=mock_migrator DEADBOLT_RUNTIME_PASSWORD=mock_runtime DEADBOLT_SYSTEM_PASSWORD=mock_system DATABASE_URL=postgres://deadbolt_runtime:mock_runtime@localhost:5432/mock MIGRATOR_DATABASE_URL=postgres://deadbolt_migrator:mock_migrator@localhost:5432/mock SYSTEM_DATABASE_URL=postgres://deadbolt_system:mock_system@localhost:5432/mock DEADBOLT_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee DEADBOLT_OIDC_ISSUER=https://i DEADBOLT_OIDC_CLIENT_ID=id DEADBOLT_OIDC_CLIENT_SECRET=s DEADBOLT_OIDC_CLI_CLIENT_ID=mock_cli_client_id DEADBOLT_STAGING_DOMAIN=staging.deadbolt.cloud docker compose -f deploy/compose/docker-compose.staging.yml --profile slot-blue --profile slot-green config --quiet
+          DEADBOLT_DB_ADMIN_PASSWORD=mock_admin DEADBOLT_MIGRATOR_PASSWORD=mock_migrator DEADBOLT_RUNTIME_PASSWORD=mock_runtime DEADBOLT_SYSTEM_PASSWORD=mock_system DATABASE_URL=postgres://deadbolt_runtime:mock_runtime@localhost:5432/mock MIGRATOR_DATABASE_URL=postgres://deadbolt_migrator:mock_migrator@localhost:5432/mock SYSTEM_DATABASE_URL=postgres://deadbolt_system:mock_system@localhost:5432/mock DEADBOLT_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee DEADBOLT_OIDC_ISSUER=https://i DEADBOLT_OIDC_CLIENT_ID=id DEADBOLT_OIDC_CLIENT_SECRET=s DEADBOLT_OIDC_CLI_CLIENT_ID=mock_cli_client_id DEADBOLT_WEBHOOK_ENCRYPTION_KEY="$(printf '%064d' 0)" DEADBOLT_STAGING_DOMAIN=staging.deadbolt.cloud docker compose -f deploy/compose/docker-compose.staging.yml --profile slot-blue --profile slot-green config --quiet
           DEADBOLT_STAGING_DOMAIN=staging.deadbolt.cloud DEADBOLT_SNIPPET_ONLY=true DRY_RUN=true ./scripts/reload-caddy.sh
 
           DRY_RUN=true ./scripts/check-backup-readiness.sh
@@ -191,6 +191,122 @@ jobs:
           curl -fs http://127.0.0.1:8080/livez >/dev/null 2>&1 || (docker compose $COMPOSE_SMOKE --profile core logs && exit 1)
           # Explicit clean teardown
           docker compose $COMPOSE_SMOKE --profile core down -v
+
+  operator-telemetry-smoke:
+    name: Operator telemetry query and alert routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      DEADBOLT_TEST_OTLP_URL: http://127.0.0.1:4318
+      DEADBOLT_TEST_METRICS_LISTEN: 0.0.0.0:18082
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: 1.27.4
+          cache: true
+      - name: Start the pinned telemetry services
+        run: |
+          gateway=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          webhook_url_file=$(mktemp)
+          printf 'http://%s:18082/notifications\n' "$gateway" > "$webhook_url_file"
+          chmod 644 "$webhook_url_file"
+          DEADBOLT_OPERATOR_WEBHOOK_URL_FILE="$webhook_url_file" \
+            DEADBOLT_ALERTMANAGER_CONFIG=../telemetry/alertmanager-webhook.yaml \
+            DEADBOLT_METRICS_TARGET="$gateway:18082" \
+            docker compose -f deploy/compose/docker-compose.yml --profile telemetry up -d
+      - name: Query committed attempt telemetry and route a backup alert
+        run: |
+          set -o pipefail
+          go test -v ./tests/integration -run '^TestOperatorTelemetryStack$' -count=1 | tee /tmp/operator-telemetry-test.log
+          grep -q '^--- PASS: TestOperatorTelemetryStack ' /tmp/operator-telemetry-test.log
+          if env -u DEADBOLT_STORAGE_S3_BUCKET -u DEADBOLT_WAL_ARCHIVE_DIR DEADBOLT_ALERTMANAGER_URL=http://127.0.0.1:9093 ./scripts/check-backup-readiness.sh; then
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:9093/api/v2/alerts | jq -e 'any(.[]; .labels.alertname == "DeadboltBackupValidationFailed" and .labels.check == "readiness")'
+      - name: Collect telemetry service logs on failure
+        if: failure()
+        run: docker compose -f deploy/compose/docker-compose.yml --profile telemetry logs --tail=100
+
+  v1-capacity-profile:
+    name: V1 capacity and recovery profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --cpus 2 --memory 1536m
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      DEADBOLT_TEST_CAPACITY: "1"
+      DEADBOLT_CAPACITY_CONTROL_PLANE_URL: http://127.0.0.1:18081
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: 1.27.4
+          cache: true
+      - name: Provision isolated database and build the candidate
+        run: |
+          set -o pipefail
+          go test -v ./tests/integration -run '^TestCleanDatabaseMigrationAsDeadboltMigrator$' -count=1 | tee "$RUNNER_TEMP/v1-db.log"
+          grep -q '^--- PASS: TestCleanDatabaseMigrationAsDeadboltMigrator ' "$RUNNER_TEMP/v1-db.log"
+          CGO_ENABLED=0 go build -ldflags "-X main.CommitSHA=$GITHUB_SHA" -o "$RUNNER_TEMP/capacity-control-plane" ./cmd/control-plane
+      - name: Start the control plane with the reference resource limits
+        run: |
+          nats=$(jq -r '.nats.image' deploy/images.lock.json)
+          runtime=$(jq -r '."debian-runtime".image' deploy/images.lock.json)
+          docker run -d --name capacity-nats --network host "$nats" -js
+          docker run -d --name capacity-candidate --network host --cpus 4 --memory 8g \
+            --mount "type=bind,source=$RUNNER_TEMP/capacity-control-plane,target=/control-plane,readonly" \
+            -e RUNTIME_MODE=local -e LISTEN_ADDR=127.0.0.1:18081 -e NATS_URL=127.0.0.1:4222 \
+            -e 'DATABASE_URL=postgres://deadbolt_runtime@127.0.0.1:5432/deadbolt_integration_test?sslmode=disable' \
+            -e 'SYSTEM_DATABASE_URL=postgres://deadbolt_system@127.0.0.1:5432/deadbolt_integration_test?sslmode=disable' \
+            "$runtime" /control-plane
+          docker info --format 'runner cpus={{.NCPU}} memory_bytes={{.MemTotal}} architecture={{.Architecture}}'
+          docker inspect capacity-candidate --format 'control-plane cpu_nanos={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}'
+          docker inspect "${{ job.services.postgres.id }}" --format 'postgres cpu_nanos={{.HostConfig.NanoCpus}} memory_bytes={{.HostConfig.Memory}}'
+          for i in $(seq 1 45); do
+            if curl -fsS "$DEADBOLT_CAPACITY_CONTROL_PLANE_URL/readyz"; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Record the active-attempt workload and scheduler latency samples
+        run: |
+          set -o pipefail
+          go test -v ./tests/integration -run '^TestV1Capacity(Profile|RecoveryLatencies)$' -count=1 | tee "$RUNNER_TEMP/v1-capacity.log"
+          grep -q '^--- PASS: TestV1CapacityProfile ' "$RUNNER_TEMP/v1-capacity.log"
+          grep -q '^--- PASS: TestV1CapacityRecoveryLatencies ' "$RUNNER_TEMP/v1-capacity.log"
+          docker stats --no-stream capacity-candidate "${{ job.services.postgres.id }}"
+      - name: Collect candidate diagnostics on failure
+        if: failure()
+        run: docker logs --tail 100 capacity-candidate
 
   go-unit-and-spike-tests:
     name: Go unit and spike tests
@@ -284,6 +400,15 @@ jobs:
         run: pnpm --filter @runtime/runner run build
       - name: Run Go integration tests shard
         run: ./scripts/run-integration-shard.sh ${{ matrix.shard }} 4
+      - name: Verify the authenticated dashboard in real Chrome
+        if: matrix.shard == 1
+        env:
+          DEADBOLT_TEST_V1_BROWSER: "1"
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          pnpm --filter @runtime/dashboard build
+          go test -v ./tests/integration -run '^TestRealChromeBrowserSmoke$' -count=1
 
   sp03-native-addon:
     name: SP-03 native addon (${{ matrix.arch }})
@@ -330,6 +455,8 @@ jobs:
       - fast-contracts-and-lint
       - security-audit
       - docker-compose-smoke
+      - operator-telemetry-smoke
+      - v1-capacity-profile
       - go-unit-and-spike-tests
       - go-integration-tests
       - sp03-native-addon

@@ -1,0 +1,16 @@
+{
+  "Rules": [
+    {
+      "ID": "deadbolt-base-backups-30-days",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "postgres/basebackups/" },
+      "Expiration": { "Days": 30 }
+    },
+    {
+      "ID": "deadbolt-wal-30-days",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "postgres/wal/" },
+      "Expiration": { "Days": 30 }
+    }
+  ]
+}

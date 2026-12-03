@@ -1,4 +1,4 @@
-import { Run, Worker, RunSnapshot, RunEventsResponse, TaskLogsResponse, ResolveReconciliationRequest, ResolveReconciliationResponse, Approval, Schedule, ScheduleOccurrence, WebhookEndpoint, WebhookDelivery, OrganizationMember, APIKeySummary, GeneratedKey } from "./types.js";
+import { Run, Worker, RunSnapshot, RunEventsResponse, TaskLogsResponse, ResolveReconciliationRequest, ResolveReconciliationResponse, Approval, Schedule, ScheduleOccurrence, WebhookEndpoint, WebhookDelivery, OrganizationMember, APIKeySummary, EnvironmentUsage, GeneratedKey } from "./types.js";
 export interface ListRunsResponse {
     items: Run[];
     nextCursor?: string | null;
@@ -62,7 +62,8 @@ export declare class DashboardApiClient {
     constructor(baseUrl?: string);
     getSession(): Promise<AuthSession | null>;
     switchOrganization(orgId: string): Promise<SwitchOrgResponse>;
-    listRuns(environment: string, cursor?: string, limit?: number): Promise<ListRunsResponse>;
+    getEnvironmentUsage(environmentId: string): Promise<EnvironmentUsage>;
+    listRuns(environment: string, cursor?: string, limit?: number, filters?: URLSearchParams): Promise<ListRunsResponse>;
     getRun(runId: string): Promise<RunSnapshot>;
     listWorkers(environment: string, cursor?: string, limit?: number): Promise<ListWorkersResponse>;
     getRunEvents(runId: string, cursor?: number, limit?: number): Promise<RunEventsResponse>;
@@ -117,6 +118,10 @@ export declare class DashboardApiClient {
         nextCursor?: string | null;
     }>;
     listProjects(): Promise<ProjectSummary[]>;
+    requestProjectDeletion(projectId: string, runDisposition: "WAIT" | "CANCEL", idempotencyKey: string): Promise<{
+        status: "PENDING" | "PURGED";
+        purgeDueAt: string;
+    }>;
     listProjectEnvironments(projectId: string): Promise<EnvironmentSummary[]>;
     loadEnvironmentCatalog(): Promise<CatalogEnvironment[]>;
     listWebhookEndpoints(environmentId: string, limit?: number, cursor?: string): Promise<{

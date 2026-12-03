@@ -83,6 +83,11 @@
       "purpose": "Public Auth0 CLI client using PKCE and http://127.0.0.1:<port>/callback"
     },
     {
+      "name": "DEADBOLT_WEBHOOK_ENCRYPTION_KEY",
+      "status": "unresolved",
+      "purpose": "Explicit hosted 32-byte webhook signing-secret encryption key, delivered privately from the approved secret store"
+    },
+    {
       "name": "DEADBOLT_SECRET_MANAGER",
       "status": "resolved",
       "purpose": "Host-protected /etc/deadbolt/staging.env (root:deadbolt-deploy 640) + GitHub Actions encrypted secrets for CI/CD"

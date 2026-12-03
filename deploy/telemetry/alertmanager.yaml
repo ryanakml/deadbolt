@@ -1,0 +1,11 @@
+route:
+  receiver: operator
+  group_by: [alertname]
+  group_wait: 0s
+  group_interval: 1m
+  repeat_interval: 1h
+receivers:
+  # Local alerts are visible in the Alertmanager UI. The telemetry smoke uses
+  # the operator webhook config to verify delivery. Hosted operators use the
+  # same receiver shape with their private endpoint before staging acceptance.
+  - name: operator

@@ -80,6 +80,24 @@ func TestGateM0_CleanCloneActionableConfigErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("HostedMissingWebhookKey", func(t *testing.T) {
+		cmd := exec.Command("go", "run", "./cmd/control-plane")
+		cmd.Dir = repoRoot
+		cmd.Env = cleanEnv(
+			"RUNTIME_MODE=hosted",
+			"COOKIE_SECURE=true",
+			"DEADBOLT_OIDC_ISSUER=https://oidc.example.test",
+			"DEADBOLT_OIDC_CLIENT_ID=fixture",
+			"DEADBOLT_ALLOWED_ORIGINS=https://deadbolt.example.test",
+			"DATABASE_URL=postgres://postgres@127.0.0.1:1/postgres?sslmode=disable",
+			"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "hosted mode requires DEADBOLT_WEBHOOK_ENCRYPTION_KEY") {
+			t.Fatalf("expected startup to fail before connecting to dependencies: %v, %s", err, out)
+		}
+	})
+
 	// 2. Hosted Mode: DEV_AUTH_ENABLED=true fails closed with remediation
 	t.Run("HostedDevAuthEnabledBarred", func(t *testing.T) {
 		cfg := auth.Config{

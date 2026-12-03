@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/execution"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 )
 
@@ -413,6 +416,84 @@ func TestIdempotencyWindowInsufficientHolds(t *testing.T) {
 	_ = validAfterClaim
 }
 
+func TestTwoSlotClaimFencesSiblingAfterOpeningReconciliationHold(t *testing.T) {
+	tc, server, orgID, envID, _ := setupWorkerIntegrationTest(t)
+	defer tc.cleanup()
+	defer server.Close()
+
+	const digest = "bundle-two-slot-claim-hold"
+	const manifest = `{
+		"targetOS":"linux","targetArchitecture":"amd64",
+		"tasks":[{"name":"task-a","entrypoint":"tasks/a.js","recovery":"idempotent",
+			"timeoutMs":5000,"idempotencyWindowMs":30000}],
+		"workflows":[{"name":"workflow-a","nodes":[
+			{"id":"node-a","type":"task","task":"task-a"},
+			{"id":"sibling","type":"task","task":"task-a"}]}]
+	}`
+	ctx := context.Background()
+	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, manifest)
+	runID, firstID := seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+	session, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "two-slot-claim-hold")
+	advertiseDigest(t, tc, orgID, session.SessionID, digest)
+
+	var siblingID string
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE run_steps SET
+			eligible_at=clock_timestamp()-INTERVAL '1 minute',
+			idempotency_valid_until=clock_timestamp()-INTERVAL '1 second'
+			WHERE id=$1::uuid`, firstID); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO run_steps
+			(organization_id,environment_id,run_id,node_id,state,eligible_at)
+			VALUES ($1,$2,$3,'sibling','READY',clock_timestamp()) RETURNING id::text`,
+			orgID, envID, runID).Scan(&siblingID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := execution.NewWorkerEngine(tc.pool)
+	result, err := engine.Claim(ctx, &worker.WorkerSessionContext{
+		WorkerID: session.WorkerID, SessionID: session.SessionID,
+		OrganizationID: orgID, EnvironmentID: envID, PoolName: "default",
+	}, &worker.PollRequestDTO{
+		ProtocolVersion: worker.ProtocolVersion, RequestID: "two-slot-claim-hold",
+		WorkerID: session.WorkerID, SessionID: session.SessionID,
+		AvailableSlots: 2, DeploymentDigests: []string{digest}, Pool: "default",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Assignments) != 0 {
+		t.Errorf("hold-opening claim returned %d assignments, want zero", len(result.Assignments))
+	}
+
+	if err := tc.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		var status, caseReason, siblingState string
+		var attempts, leases, nextAttempt int
+		if err := tx.QueryRow(ctx, `SELECT r.status, rc.reason, sibling.state, sibling.next_attempt_number,
+			(SELECT count(*) FROM task_attempts WHERE step_id=sibling.id),
+			(SELECT count(*) FROM task_leases WHERE step_id=sibling.id)
+			FROM runs r
+			JOIN run_steps sibling ON sibling.run_id=r.id AND sibling.id=$2::uuid
+			JOIN reconciliation_cases rc ON rc.step_id=$3::uuid AND rc.status='OPEN'
+			WHERE r.id=$1::uuid`, runID, siblingID, firstID).
+			Scan(&status, &caseReason, &siblingState, &nextAttempt, &attempts, &leases); err != nil {
+			return err
+		}
+		if status != "WAITING" || caseReason != "IDEMPOTENCY_WINDOW_INSUFFICIENT" {
+			t.Errorf("run status and case reason = %s/%s, want WAITING/IDEMPOTENCY_WINDOW_INSUFFICIENT", status, caseReason)
+		}
+		if siblingState != "READY" || nextAttempt != 1 || attempts != 0 || leases != 0 {
+			t.Errorf("sibling state=%s next attempt=%d attempts=%d leases=%d, want READY/1/0/0",
+				siblingState, nextAttempt, attempts, leases)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAbsentWorkersSpendNoAttempt proves a READY step with no worker creates
 // no attempt and spends no budget.
 func TestAbsentWorkersSpendNoAttempt(t *testing.T) {
@@ -657,4 +738,83 @@ func TestMalformedRecoveryPolicyCannotRetry(t *testing.T) {
 			t.Fatalf("%s: no timer and no second attempt allowed, got timers=%d attempts=%d", c.name, pendingTimers, attempts)
 		}
 	}
+}
+
+func TestFailureExplorerFilters(t *testing.T) {
+	tc, server, orgID, envID, _ := setupWorkerIntegrationTest(t)
+	defer tc.cleanup()
+	defer server.Close()
+	session, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "failure-explorer")
+	reader := bootstrapTestKey(t, tc.service, orgID, envID, []string{tenant.CapRunsRead})
+
+	var from time.Time
+	if err := tc.runtimePool.QueryRow(context.Background(), "SELECT clock_timestamp()").Scan(&from); err != nil {
+		t.Fatal(err)
+	}
+	const digest = "bundle-failure-explorer"
+	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, safeManifest(1, 1000, 30000))
+	var failed []string
+	for i := range 2 {
+		runID, _ := seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+		assignment := claimExecution(t, server, session, digest, fmt.Sprintf("failure-explorer-%d", i))
+		startNode(t, server, session, assignment.AttemptID, assignment.OwnershipEpoch)
+		completeWithError(t, server, session, assignment, "PROVIDER_FAILURE", false, "NOT_APPLIED", "")
+		failed = append(failed, runID)
+	}
+	// This run has the same deployment and falls in the same time window,
+	// but it has not failed and has no associated worker attempt.
+	seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+
+	filters := url.Values{
+		"environment": {envID}, "failedOnly": {"true"}, "reasonCode": {"PROVIDER_FAILURE"},
+		"deploymentId": {deploymentID}, "workerId": {session.WorkerID},
+		"createdFrom": {from.Format(time.RFC3339Nano)}, "limit": {"1"},
+	}
+	get := func(wantStatus int) execution.RunListResponseDTO {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, server.URL+"/v1/runs?"+filters.Encode(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+reader.PlaintextKey)
+		req.Header.Set("X-Organization-ID", orgID)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != wantStatus {
+			t.Fatalf("expected HTTP %d, got %d", wantStatus, res.StatusCode)
+		}
+		var page execution.RunListResponseDTO
+		if wantStatus == http.StatusOK {
+			if err := json.NewDecoder(res.Body).Decode(&page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return page
+	}
+	first := get(http.StatusOK)
+	if len(first.Items) != 1 || first.Items[0].ID != failed[1] || first.NextCursor == nil {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	filters.Set("cursor", *first.NextCursor)
+	second := get(http.StatusOK)
+	if len(second.Items) != 1 || second.Items[0].ID != failed[0] || second.NextCursor != nil {
+		t.Fatalf("unexpected second page: %+v", second)
+	}
+	filters.Del("cursor")
+	filters.Set("workerId", "00000000-0000-4000-8000-000000000001")
+	if page := get(http.StatusOK); len(page.Items) != 0 {
+		t.Fatalf("unrelated worker matched runs: %+v", page)
+	}
+	filters.Set("workerId", session.WorkerID)
+	filters.Set("createdBefore", from.Format(time.RFC3339Nano))
+	get(http.StatusBadRequest)
+	filters.Del("createdFrom")
+	if page := get(http.StatusOK); len(page.Items) != 0 {
+		t.Fatalf("runs outside the time window matched: %+v", page)
+	}
+	filters.Set("workerId", "invalid")
+	get(http.StatusBadRequest)
 }

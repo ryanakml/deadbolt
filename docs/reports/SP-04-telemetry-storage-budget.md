@@ -89,3 +89,7 @@ latency, prune is batch-bounded, drops are accounted, and no correctness
 event was lost under flood. No backend replacement. Re-measure at higher
 log volumes on CI hardware if flood rates grow; monetary cost to be added
 only from a real priced environment.
+
+## V1 remeasurement
+
+See the [V1 capacity profile](V1-capacity-profile.md) for measured PostgreSQL storage growth, task-log budget signals, and the fault-suite command.

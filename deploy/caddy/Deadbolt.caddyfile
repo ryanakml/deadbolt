@@ -1,6 +1,7 @@
 # deploy/caddy/Deadbolt.caddyfile
 # Managed reverse proxy snippet for Deadbolt Milestone 0 Staging
 {$DEADBOLT_STAGING_DOMAIN} {
+    respond /metrics 404
     reverse_proxy deadbolt-control-plane-blue:8080 {
         header_up Host {host}
         header_up X-Real-IP {remote_host}

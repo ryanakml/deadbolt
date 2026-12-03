@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/recovery"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
@@ -42,6 +43,17 @@ func (s *Service) CreateRunInTx(
 ) (*RunDTO, bool, error) {
 	var resultRun *RunDTO
 	var isReplay bool
+	// Serialize all environment admission decisions. The lock must be
+	// acquired before counting nonterminal runs or recent creates so
+	// concurrent CreateRun requests cannot pass the same cap together.
+	var admissionEnvironmentID string
+	var projectDeletionMode *string
+	if err := tx.QueryRow(ctx, `SELECT environment_id::text, project_deletion_mode
+			FROM environment_admissions
+			WHERE environment_id = $1::uuid AND organization_id = $2::uuid
+			FOR UPDATE`, envID, orgID).Scan(&admissionEnvironmentID, &projectDeletionMode); err != nil {
+		return nil, false, fmt.Errorf("lock environment admission: %w", err)
+	}
 	// 1. Check idempotency record under lock
 	// PostgreSQL advisory transaction locks serialize a previously unseen key
 	// too; SELECT FOR UPDATE alone cannot lock a missing row.
@@ -77,25 +89,18 @@ func (s *Service) CreateRunInTx(
 		return nil, false, recovery.ErrAdmissionDisabled
 	}
 
-	// 2. Serialize all environment admission decisions. The lock must be
-	// acquired before counting nonterminal runs or recent creates so
-	// concurrent CreateRun requests cannot pass the same cap together.
-	var admissionEnvironmentID string
-	if err := tx.QueryRow(ctx, `SELECT environment_id::text
-			FROM environment_admissions
-			WHERE environment_id = $1::uuid AND organization_id = $2::uuid
-			FOR UPDATE`, envID, orgID).Scan(&admissionEnvironmentID); err != nil {
-		return nil, false, fmt.Errorf("lock environment admission: %w", err)
+	if projectDeletionMode != nil {
+		return nil, false, tenant.ErrProjectDeleting
 	}
 	var remainingTokens float64
 	if err := tx.QueryRow(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens = LEAST(10::double precision,
-				create_rate_tokens + EXTRACT(EPOCH FROM (clock_timestamp() - create_rate_updated_at)) * 5) - 1,
-				create_rate_updated_at = clock_timestamp(), updated_at = clock_timestamp()
+			SET create_rate_v1_tokens = LEAST($3::double precision,
+				create_rate_v1_tokens + GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - create_rate_v1_updated_at))) * $4::double precision) - 1,
+				create_rate_v1_updated_at = clock_timestamp(), updated_at = clock_timestamp()
 			WHERE environment_id = $1::uuid AND organization_id = $2::uuid
-			  AND LEAST(10::double precision,
-				create_rate_tokens + EXTRACT(EPOCH FROM (clock_timestamp() - create_rate_updated_at)) * 5) >= 1
-			RETURNING create_rate_tokens`, envID, orgID).Scan(&remainingTokens); err != nil {
+			  AND LEAST($3::double precision,
+				create_rate_v1_tokens + GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - create_rate_v1_updated_at))) * $4::double precision) >= 1
+			RETURNING create_rate_v1_tokens`, envID, orgID, limits.CreateRunBurst, limits.CreateRunsPerSecond).Scan(&remainingTokens); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, false, ErrCreateRateLimited
 		}

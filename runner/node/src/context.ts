@@ -69,6 +69,7 @@ export function createTaskContext(
   signal: AbortSignal,
   stepId: string,
   env?: Record<string, string>,
+  traceparent?: string,
 ): TaskContext {
   if (typeof stepId !== "string" || stepId.length === 0) {
     throw new TypeError("stepId is required");
@@ -79,6 +80,7 @@ export function createTaskContext(
     operationId,
     signal,
     stepId,
+    traceparent,
     logger,
     log: logger,
     env: Object.freeze({ ...(env ?? {}) }),

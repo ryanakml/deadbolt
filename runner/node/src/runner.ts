@@ -157,6 +157,7 @@ export async function executeTask(
     abortController.signal,
     taskInput.stepId,
     taskInput.env,
+    taskInput.traceparent,
   );
 
   let completion: TaskCompletion;

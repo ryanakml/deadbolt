@@ -9,13 +9,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/jackc/pgx/v5"
 )
 
 // Service provides organization, member, project, environment, and API key operations.
 type Service struct {
-	pool *storage.Pool
+	pool            *storage.Pool
+	deletionJournal ProjectDeletionJournal
 }
 
 // NewService constructs a new tenant service.
@@ -474,20 +476,26 @@ func (s *Service) CreateEnvironment(ctx context.Context, orgID string, projectID
 		return nil, ErrInvalidEnvironment
 	}
 	if maxConcurrency <= 0 {
-		maxConcurrency = 10
+		maxConcurrency = limits.ConcurrentAttempts
+	}
+	if maxConcurrency > limits.ConcurrentAttempts {
+		return nil, ErrConcurrencyLimit
 	}
 
 	var env Environment
 	_, err := s.withCommandTx(ctx, orgID, "", http.StatusCreated, func(ctx context.Context, tx storage.Tx) error {
 		// Verify project exists
-		var exists int
-		checkProj := `SELECT 1 FROM projects WHERE organization_id = $1 AND id = $2`
-		err := tx.QueryRow(ctx, checkProj, orgID, projectID).Scan(&exists)
+		var deletionRequestedAt *time.Time
+		checkProj := `SELECT deletion_requested_at FROM projects WHERE organization_id = $1 AND id = $2 FOR SHARE`
+		err := tx.QueryRow(ctx, checkProj, orgID, projectID).Scan(&deletionRequestedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if deletionRequestedAt != nil {
+			return ErrProjectDeleting
 		}
 
 		// Insert environment
@@ -676,6 +684,9 @@ func (s *Service) BootstrapAPIKey(ctx context.Context, orgID string, envID strin
 func (s *Service) createAPIKeyInternal(ctx context.Context, orgID string, envID string, capabilities []string, expiryDays int, audit *AuditContext) (*GeneratedKey, error) {
 	var genKey GeneratedKey
 	_, err := s.withCommandTx(ctx, orgID, "", http.StatusCreated, func(ctx context.Context, tx storage.Tx) error {
+		if err := CheckEnvironmentAdmission(ctx, tx, orgID, envID); err != nil {
+			return err
+		}
 		// Look up environment to get name for prefix
 		var envName string
 		queryEnv := `SELECT name FROM environments WHERE organization_id = $1 AND id = $2`
@@ -846,6 +857,22 @@ func (s *Service) RotateAPIKey(ctx context.Context, orgID string, keyID string, 
 
 	var genKey GeneratedKey
 	_, err := s.withCommandTx(ctx, orgID, "", http.StatusOK, func(ctx context.Context, tx storage.Tx) error {
+		// Lock the environment ahead of the key so deletion and rotation
+		// cannot acquire the same two locks in opposite orders.
+		var requestedEnvID string
+		err := tx.QueryRow(ctx, `SELECT environment_id::text FROM api_keys WHERE organization_id=$1::uuid AND id=$2::uuid`, orgID, keyID).Scan(&requestedEnvID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if callerEnvID != "" && requestedEnvID != callerEnvID {
+			return ErrEnvironmentMismatch
+		}
+		if err := CheckEnvironmentAdmission(ctx, tx, orgID, requestedEnvID); err != nil {
+			return err
+		}
 		// 1. Select existing key with row lock
 		var envID string
 		var caps []string
@@ -856,7 +883,7 @@ func (s *Service) RotateAPIKey(ctx context.Context, orgID string, keyID string, 
 			WHERE organization_id = $1 AND id = $2
 			FOR UPDATE
 		`
-		err := tx.QueryRow(ctx, query, orgID, keyID).Scan(&envID, &caps, &revokedAt)
+		err = tx.QueryRow(ctx, query, orgID, keyID).Scan(&envID, &caps, &revokedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}

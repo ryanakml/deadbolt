@@ -28,6 +28,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/scheduling"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/storage/migrator"
+	"github.com/Ryanakml/Deadbolt/internal/telemetry"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/webhooks"
 )
@@ -53,6 +54,9 @@ func main() {
 func run() error {
 	logger := log.New(os.Stdout, "[DEADBOLT_CONTROL_PLANE] ", log.LstdFlags|log.Lmsgprefix)
 
+	verifyWebhookKey := flag.Bool("verify-webhook-encryption-key", false, "Verify persisted webhook secrets with the configured wrapping key and exit")
+	rewrapWebhookKey := flag.Bool("rewrap-webhook-encryption-key", false, "Re-encrypt persisted webhook secrets with the configured wrapping key during offline maintenance and exit")
+	legacyWebhookKey := flag.Bool("from-legacy-webhook-key", false, "Use the former implicit key as the rewrap source")
 	migrateFlag := flag.Bool("migrate", false, "Run database schema migrations and exit")
 	prepareRecoveryFlag := flag.Bool("prepare-disaster-recovery", false, "Prepare disaster recovery holds with operator database authority and exit (Blueprint §27.3)")
 	verifyRecoveryFlag := flag.Bool("verify-recovery-integrity", false, "Verify recovery integrity with operator database authority and exit")
@@ -65,6 +69,13 @@ func run() error {
 	operatorNotesFlag := flag.String("operator-notes", os.Getenv("DEADBOLT_OPERATOR_NOTES"), "Operator notes recorded on the incident")
 	resumeModeFlag := flag.String("resume-mode", os.Getenv("DEADBOLT_RESUME_MODE"), "Target mode for --resume-recovery: READ_ONLY, RESUMING, or ACTIVE")
 	flag.Parse()
+
+	if (*verifyWebhookKey && *rewrapWebhookKey) || (*legacyWebhookKey && !*rewrapWebhookKey) {
+		return errors.New("select one webhook key operation; --from-legacy-webhook-key requires --rewrap-webhook-encryption-key")
+	}
+	if *verifyWebhookKey || *rewrapWebhookKey {
+		return runWebhookKeyOperation(logger, *rewrapWebhookKey, *legacyWebhookKey)
+	}
 
 	if *migrateFlag || os.Getenv("DEADBOLT_RUN_MIGRATIONS") == "true" {
 		return runMigrations(logger)
@@ -191,6 +202,12 @@ func run() error {
 			"Remediation: Configure DATABASE_URL=postgres://<user>:<password>@<host>:<port>/<dbname>?sslmode=...")
 	}
 
+	if runtimeMode == auth.ModeHosted {
+		if _, err := webhooks.ConfiguredMasterKey(); err != nil {
+			return fmt.Errorf("hosted mode requires DEADBOLT_WEBHOOK_ENCRYPTION_KEY: %w", err)
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -301,6 +318,14 @@ func run() error {
 		// the runtime pool so each write remains constrained by WithTenantTx(orgID) and RLS.
 		if pool != nil {
 			retentionService := execution.NewService(storage.NewPool(pool), nil)
+			var projectObjects *artifacts.Service
+			projectTenants := tenant.NewService(storage.NewPool(pool))
+			if store, ok := artifacts.StoreFromEnv(); ok {
+				projectObjects = artifacts.NewService(storage.NewPool(pool), store)
+				if journal, ok := store.(tenant.ProjectDeletionJournal); ok {
+					projectTenants.SetProjectDeletionJournal(journal)
+				}
+			}
 			// The scheduler resolves environments itself, so it needs a tenant
 			// service of its own rather than the nil one the retention path uses.
 			scheduleEngine := scheduling.NewEngine(
@@ -351,12 +376,16 @@ func run() error {
 				if _, err := retentionService.PruneExpiredTaskLogs(ctx, orgID, 1000); err != nil {
 					return err
 				}
-				// Orphan artifact collection runs on the same bounded sweep.
-				// Unconfigured stores skip silently; configured ones collect
-				// one bounded batch per pass.
-				if store, ok := artifacts.StoreFromEnv(); ok {
-					gc := artifacts.NewService(storage.NewPool(pool), store)
-					if _, err := gc.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil {
+				if err := retentionService.PruneExpiredLifecycleRecords(ctx, orgID); err != nil {
+					return err
+				}
+				if projectObjects != nil {
+					if workerEngine != nil {
+						if err := controlplane.SweepProjectDeletions(ctx, storage.NewPool(pool), projectTenants, workerEngine, projectObjects, orgID); err != nil {
+							logger.Printf("[SCHEDULER] Project deletion for %s failed: %v", orgID, err)
+						}
+					}
+					if _, err := projectObjects.CollectGarbage(ctx, orgID, 50, time.Now()); err != nil {
 						return err
 					}
 				}
@@ -419,11 +448,26 @@ func run() error {
 		defer webhookDispatcher.Stop()
 	}
 
+	if endpoint := telemetry.Endpoint(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")); endpoint != "" {
+		shutdownTelemetry, err := telemetry.Configure(ctx, endpoint)
+		if err != nil {
+			logger.Print("Telemetry exporter configuration failed")
+		} else {
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = shutdownTelemetry(shutdownCtx)
+			}()
+		}
+	}
+
 	mux := BuildMuxWithComponents(cfg, pool, healthChecker, outboxMetrics, logger, eventHub, workerEngine)
 
 	server := &http.Server{
-		Addr:         listenAddr,
-		Handler:      mux,
+		Addr: listenAddr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mux.ServeHTTP(w, r.WithContext(telemetry.Extract(r.Context(), r.Header)))
+		}),
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,

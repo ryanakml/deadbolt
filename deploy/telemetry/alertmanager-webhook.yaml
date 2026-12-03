@@ -1,0 +1,12 @@
+route:
+  receiver: operator
+  group_by: [alertname]
+  group_wait: 0s
+  group_interval: 1m
+  repeat_interval: 1h
+receivers:
+  - name: operator
+    webhook_configs:
+      - url_file: /etc/alertmanager/operator-webhook-url
+        send_resolved: true
+        max_alerts: 10

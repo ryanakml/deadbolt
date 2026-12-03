@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 )
 
 // Durable retry/timer contract for Blueprint §15.1, §14.1 and §17.
@@ -23,8 +25,8 @@ import (
 //     extended; insufficient window routes to reconciliation, never to blind retry.
 
 const (
-	DefaultMaxAttempts      = 3
-	MaxMaxAttempts          = 10
+	DefaultMaxAttempts      = limits.DefaultTaskAttempts
+	MaxMaxAttempts          = limits.TaskAttempts
 	MinMaxAttempts          = 1
 	DefaultInitialDelayMs   = 1000
 	DefaultMaxDelayMs       = 30000

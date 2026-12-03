@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -568,5 +569,97 @@ func TestWebhookRunCompletionAtomicity(t *testing.T) {
 	}
 	if deliveryStatus != "PENDING" {
 		t.Fatalf("expected delivery status PENDING, got %s", deliveryStatus)
+	}
+}
+
+func TestWebhookReceiverAcceptsBeforeResponseTimeout(t *testing.T) {
+	t.Setenv("DEADBOLT_WEBHOOKS_ALLOW_INSECURE_HTTP_TESTING", "true")
+	tc, orgID, envID := setupWebhookTestContext(t)
+	defer tc.cleanup()
+
+	type receipt struct {
+		EventID    string
+		DeliveryID string
+	}
+	var mu sync.Mutex
+	var received []receipt
+	effects := make(map[string]struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event webhooks.EventPayload
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.ID == "" {
+			http.Error(w, "invalid event", http.StatusBadRequest)
+			return
+		}
+		incoming := receipt{EventID: event.ID, DeliveryID: r.Header.Get(webhooks.HeaderDelivery)}
+		mu.Lock()
+		_, duplicate := effects[incoming.EventID]
+		effects[incoming.EventID] = struct{}{}
+		received = append(received, incoming)
+		mu.Unlock()
+		if !duplicate {
+			// The receiver recorded the event before the sender's HTTP
+			// deadline. The retry can observe the original identity.
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	key := webhooks.DefaultMasterKey()
+	service := webhooks.NewService(tc.pool, key, webhooks.DefaultSSRFConfig())
+	audit := &tenant.AuditContext{ActorType: tenant.IdentityTypeMachine}
+	if _, _, err := service.CreateEndpoint(ctx, orgID, envID, server.URL, []string{"run.failed"}, audit); err != nil {
+		t.Fatal(err)
+	}
+	eventID := newUUID(t)
+	runID := newUUID(t)
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		return service.EnqueueDeliveryTx(ctx, tx, orgID, envID, "run.failed", runID, eventID, time.Now(), nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := webhooks.DefaultDispatcherConfig()
+	config.SSRF.TotalTimeout = 300 * time.Millisecond
+	dispatcher := webhooks.NewDispatcher(tc.runtimePool, key, config, nil)
+	dispatch := func() {
+		t.Helper()
+		if count, err := dispatcher.DispatchOnce(ctx); err != nil || count != 1 {
+			t.Fatalf("webhook dispatch returned count=%d err=%v", count, err)
+		}
+	}
+	check := func(wantStatus string, wantAttempts int) {
+		t.Helper()
+		if err := tc.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+			var status string
+			var attempts int
+			if err := tx.QueryRow(ctx, "SELECT status, attempts FROM webhook_deliveries WHERE event_id=$1::uuid", eventID).Scan(&status, &attempts); err != nil {
+				return err
+			}
+			if status != wantStatus || attempts != wantAttempts {
+				t.Errorf("delivery status=%s attempts=%d, expected %s and %d", status, attempts, wantStatus, wantAttempts)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dispatch()
+	check("PENDING", 1)
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE webhook_deliveries SET next_at=clock_timestamp() WHERE event_id=$1::uuid", eventID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch()
+	check("DELIVERED", 2)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 || len(effects) != 1 || received[0].EventID != eventID ||
+		received[0].DeliveryID == "" || received[0] != received[1] {
+		t.Fatalf("retry did not preserve one event and delivery identity: receipts=%d effects=%d", len(received), len(effects))
 	}
 }

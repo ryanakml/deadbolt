@@ -50,7 +50,10 @@ fi
 # 3. Archive to local/mounted directory (used in local integration tests and volume archives)
 if [[ -n "${DEADBOLT_WAL_ARCHIVE_DIR:-}" ]]; then
   mkdir -p "${DEADBOLT_WAL_ARCHIVE_DIR}"
-  if cp "$WAL_PATH" "${DEADBOLT_WAL_ARCHIVE_DIR}/${WAL_FILE}"; then
+  # Keep a segment invisible to restore until the copy is complete.
+  temp_wal=$(mktemp "${DEADBOLT_WAL_ARCHIVE_DIR}/.${WAL_FILE}.XXXXXX")
+  trap 'rm -f -- "$temp_wal"' EXIT
+  if cp "$WAL_PATH" "$temp_wal" && mv -f -- "$temp_wal" "${DEADBOLT_WAL_ARCHIVE_DIR}/${WAL_FILE}"; then
     exit 0
   else
     echo "[WAL_ARCHIVE_ERROR] Failed to copy WAL segment $WAL_FILE to ${DEADBOLT_WAL_ARCHIVE_DIR}" >&2

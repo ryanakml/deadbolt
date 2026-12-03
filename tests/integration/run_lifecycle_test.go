@@ -340,6 +340,18 @@ func TestCreateRunIdempotencyAnd202(t *testing.T) {
 		t.Fatalf("replay returned different run ID: expected %s, got %s", run.ID, replayRun.ID)
 	}
 
+	// The accepted-run meter is committed once under the original run ID.
+	var runMeterCount int
+	var runMeterTotal int64
+	err = tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(quantity), 0)
+			FROM usage_records WHERE environment_id=$1::uuid AND source_event_id=$2::uuid AND meter_type='RUN_ACCEPTED'`,
+			envID, run.ID).Scan(&runMeterCount, &runMeterTotal)
+	})
+	if err != nil || runMeterCount != 1 || runMeterTotal != 1 {
+		t.Fatalf("expected one run acceptance meter after replay, got count=%d total=%d: %v", runMeterCount, runMeterTotal, err)
+	}
+
 	// Verify replay did not create another audit event
 	err = tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE organization_id = $1::uuid AND target_id = $2::uuid AND action = 'run.create'`, orgID, run.ID).

@@ -53,6 +53,10 @@ if [[ "$DRY_RUN" == "true" ]]; then
   exit 0
 fi
 
+# shellcheck source=report-backup-validation.sh
+source "$(dirname "${BASH_SOURCE[0]}")/report-backup-validation.sh"
+trap 'backup_status=$?; report_backup_validation readiness "$backup_status" || err "Backup alert delivery failed"' EXIT
+
 log "Starting backup & WAL readiness verification..."
 
 if [[ -z "$S3_BUCKET" && -z "${DEADBOLT_WAL_ARCHIVE_DIR:-}" ]]; then

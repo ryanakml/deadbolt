@@ -143,7 +143,7 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
      1b. **Fresh-Host First Deploy Detection**:
    - Checks for the durable bootstrap marker `/opt/deadbolt/releases/bootstrap_complete`.
    - If missing (uninitialized host), automatically activates `--bootstrap` mode and delegates to `scripts/bootstrap-staging-cluster.sh`.
-   - Initializes PostgreSQL and NATS on `deadbolt_staging_net`, takes the first verified base backup, verifies backup readiness, installs the 14-day retention backup cron, and records the durable bootstrap marker only on complete success.
+   - Initializes PostgreSQL and NATS on `deadbolt_staging_net`, takes the first verified base backup, verifies backup readiness, installs the 30-day retention backup cron, and records the durable bootstrap marker only on complete success.
 2. **Backup & Headroom Pre-flight Checks**:
    - Validates memory (≥1024 MiB) and disk (≥4096 MiB).
    - Verifies FlowDesk co-tenant containers are running and untouched.
@@ -159,6 +159,7 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
      ```
    - Schema changes must be backward-compatible (additive only).
 5. **Candidate Launch into Inactive Slot**:
+   - The candidate image verifies all persisted webhook ciphertext with the configured wrapping key before launch. Every running slot must use the same configured key.
    - Identifies active slot from `/opt/deadbolt/releases/active_slot` (e.g. `blue` on port 8088).
    - Starts candidate in alternate slot (e.g. `green` on port 8089). Active instance continues serving traffic uninterrupted.
 6. **Pre-Traffic Readiness Gating**:
@@ -194,6 +195,36 @@ Automated deployment is executed via `scripts/deploy-staging.sh`:
 
 ---
 
+### Webhook wrapping key migration
+
+Keep one `DEADBOLT_WEBHOOK_ENCRYPTION_KEY` value across serving slots and normal binary rollbacks. The deployment script checks both running slots before rollout and uses the candidate image to read every current and previous signing-secret ciphertext before starting the candidate. The check includes disabled endpoints. An incompatible value, a failed inventory, or a running slot with a different or implicit key stops promotion.
+
+Use the following maintenance procedure for a cluster that used the former implicit development key, or for an intentional change to the wrapping key. This change preserves the signing secret that the receiver already uses.
+
+1. Schedule a maintenance window. Pause deployment and rollback jobs. Close Deadbolt ingress and stop both Deadbolt control-plane slots, including their webhook dispatchers. Leave PostgreSQL running and verify that the database backup is recoverable. Confirm both slots remain stopped until rewrap and verification succeed.
+2. Provision the new wrapping key through the approved secret store and protected host configuration. Export `DEADBOLT_WEBHOOK_ENCRYPTION_KEY` and `MIGRATOR_DATABASE_URL` from the protected configuration used for the target database. Set `CANDIDATE_DIGEST` to the reviewed immutable image digest.
+3. Rewrap from the former implicit key. If the database used a previous **explicit** key, export it privately as `DEADBOLT_PREVIOUS_WEBHOOK_ENCRYPTION_KEY` and use `-e DEADBOLT_PREVIOUS_WEBHOOK_ENCRYPTION_KEY` before the image argument instead of the `--from-legacy-webhook-key` flag. Use one source per invocation.
+
+   ```bash
+   docker run --rm --network deadbolt_staging_net \
+     -e MIGRATOR_DATABASE_URL -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+     "$CANDIDATE_DIGEST" --rewrap-webhook-encryption-key --from-legacy-webhook-key
+   ```
+
+   The command aborts the entire transaction if either ciphertext cannot be read with the new or source key. Repeat the command safely after a successful commit if necessary. Keep ingress closed on failure and resolve the key or restore issue before resuming.
+
+4. Verify with the destination key alone before starting either slot.
+
+   ```bash
+   docker run --rm --network deadbolt_staging_net \
+     -e MIGRATOR_DATABASE_URL -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+     "$CANDIDATE_DIGEST" --verify-webhook-encryption-key
+   ```
+
+   Record the image digest, successful verifier exit, and endpoint count. Keep keys, plaintext secrets, and ciphertext out of the evidence. Proceed with promotion only after verification succeeds. Keep the new key in both slots during binary rollback. Preserve prior key access through the protected backup recovery process for snapshots made before rewrap.
+
+5. After reopening ingress, record a signed canary delivery accepted by its receiver. Notify webhook owners to rotate their **signing** secrets through the normal overlap procedure if exposure of the prior wrapping key compromised those secrets.
+
 ## 5. Rollback Procedure
 
 If candidate health checks fail or post-deployment smoke tests detect an anomaly, automated rollback triggers:
@@ -211,6 +242,25 @@ If candidate health checks fail or post-deployment smoke tests detect an anomaly
 - **NEVER Rolls Back Database**: Backward compatibility ensures the previous binary runs safely against the newly migrated schema. Down migrations are **strictly prohibited** during automated rollback.
 - **Preserves Persistent Volumes**: `deadbolt_staging_postgres_data` is untouched.
 - **FlowDesk Isolation**: FlowDesk containers, networks, volumes, and routes remain completely untouched.
+
+### Active-run migration drill
+
+Run the previous and candidate control-plane binaries against an isolated
+Docker PostgreSQL database. The local regression starts a worker attempt
+before applying forward migrations, confirms the candidate returns HTTP 503 on
+the old schema, and checks that the known-good binary remains ready. After
+migration the candidate becomes ready. Restart the previous binary and verify
+that it can complete the original attempt with its original ownership epoch and
+deployment pin while the expanded schema remains current.
+
+```sh
+go test -v ./tests/integration -run '^Test(ActiveRunMigrationAndReadinessRollback|MigrationAdvisoryLockBlocking)$' -count=1
+```
+
+For hosted acceptance, record both candidate and known-good image digests,
+their `/version` responses, the candidate readiness failure, the selected
+edge slot before and after rollback, and the expanded schema version. Use an
+isolated or disposable staging run for the old-lease fixture.
 
 ---
 

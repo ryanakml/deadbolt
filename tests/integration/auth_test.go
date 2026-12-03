@@ -26,6 +26,9 @@ import (
 
 	"github.com/Ryanakml/Deadbolt/internal/auth"
 	"github.com/Ryanakml/Deadbolt/internal/auth/oidcfixture"
+	"github.com/Ryanakml/Deadbolt/internal/controlplane"
+	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/tenant"
 )
 
 // TestOIDCLoginAndSessionLifecycle verifies full OIDC PKCE flow, JWKS verification,
@@ -1223,11 +1226,52 @@ func TestRealChromeBrowserSmoke(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "action": "browser-smoke-mutation"})
 	}))))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("<!DOCTYPE html><html><body><h1>Deadbolt Dashboard</h1></body></html>"))
-	})
+	fullDashboard := os.Getenv("DEADBOLT_TEST_V1_BROWSER") == "1"
+	if fullDashboard {
+		ctx := context.Background()
+		viewer, err := store.GetOrCreateUserFromOIDC(ctx, &auth.Identity{
+			Issuer: fixture.URL(), Subject: "usr-fixture-sub-001", Email: "tester@deadbolt.local",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := tenant.NewService(storage.NewPool(runtimePool))
+		owner, err := tenant.NewUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		org, err := svc.CreateOrganization(ctx, owner, "V1 Browser")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.AddMember(ctx, org.ID, viewer.ID, tenant.RoleViewer); err != nil {
+			t.Fatal(err)
+		}
+		project, err := svc.CreateProject(ctx, org.ID, "V1 Browser")
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := svc.CreateEnvironment(ctx, org.ID, project.ID, tenant.EnvStaging, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc := &tenantTestContext{pool: storage.NewPool(runtimePool)}
+		deployment := seedRetryDeployment(t, tc, org.ID, env.ID, "v1-browser", safeManifest(1, 1000, 30000))
+		run, _ := seedExecutionRun(t, tc, org.ID, env.ID, deployment, "node-a")
+		if err := tc.pool.WithTenantTx(ctx, org.ID, func(ctx context.Context, tx storage.Tx) error {
+			_, err := tx.Exec(ctx, "UPDATE runs SET status='FAILED', reason_code='BROWSER_FIXTURE_FAILURE' WHERE id=$1::uuid", run)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mux.Handle("/", controlplane.BuildMux(cfg, runtimePool, nil, nil))
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!DOCTYPE html><html><body><h1>Deadbolt Dashboard</h1></body></html>"))
+		})
+	}
 
 	bffServer := &httptest.Server{
 		Listener: l,
@@ -1245,7 +1289,11 @@ func TestRealChromeBrowserSmoke(t *testing.T) {
 		t.Fatalf("browser-smoke.mjs not found at %s: %v", scriptPath, err)
 	}
 
-	cmd := exec.Command(nodePath, scriptPath, bffServer.URL)
+	args := []string{scriptPath, bffServer.URL}
+	if fullDashboard {
+		args = append(args, "--dashboard")
+	}
+	cmd := exec.Command(nodePath, args...)
 	out, err := cmd.CombinedOutput()
 	outputStr := string(out)
 	t.Logf("browser-smoke output:\n%s", outputStr)
@@ -1255,6 +1303,9 @@ func TestRealChromeBrowserSmoke(t *testing.T) {
 	}
 
 	if strings.Contains(outputStr, "Chrome/Chromium executable not found") || strings.Contains(outputStr, "Chrome remote debugging unavailable") {
+		if fullDashboard {
+			t.Fatal("V1 dashboard verification requires a working real browser")
+		}
 		t.Skip("Chrome/Chromium headless execution unavailable in this environment; skipping browser smoke test (real browser acceptance evidence recorded separately)")
 	}
 

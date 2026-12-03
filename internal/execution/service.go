@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/telemetry"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 	"github.com/jackc/pgx/v5"
@@ -22,6 +24,7 @@ var (
 	ErrNoActiveDeployment    = errors.New("NO_ACTIVE_DEPLOYMENT: No active deployment found for workflow")
 	ErrDeploymentNotFound    = errors.New("DEPLOYMENT_NOT_FOUND: Deployment not found")
 	ErrWorkflowNotFound      = errors.New("WORKFLOW_NOT_FOUND: Workflow not found in deployment")
+	ErrRunPayloadExpired     = errors.New("RUN_PAYLOAD_EXPIRED: Provide new input to rerun this workflow")
 	ErrRunNotFound           = errors.New("RUN_NOT_FOUND: Run not found")
 	ErrSchemaViolation       = errors.New("SCHEMA_VIOLATION: Input does not conform to workflow schema")
 	ErrEnvironmentNotFound   = errors.New("ENVIRONMENT_NOT_FOUND: Environment not found")
@@ -35,9 +38,9 @@ var (
 
 const (
 	maxInlinePayloadBytes = worker.MaxInlinePayloadBytes
-	maxWorkflowNodes      = 50
-	maxNonterminalRuns    = 100
-	maxRunEvents          = 10000
+	maxWorkflowNodes      = limits.WorkflowNodes
+	maxNonterminalRuns    = limits.NonterminalRuns
+	maxRunEvents          = limits.RunEvents
 )
 
 type Service struct {
@@ -143,6 +146,7 @@ func (s *Service) CreateRun(
 	input any,
 	audit *tenant.AuditContext,
 ) (*RunDTO, bool, error) {
+	started := time.Now()
 	if audit == nil {
 		return nil, false, tenant.ErrAuditRequired
 	}
@@ -194,6 +198,9 @@ func (s *Service) CreateRun(
 	if err != nil {
 		return nil, false, err
 	}
+	if !isReplay {
+		telemetry.Operation(ctx, "run.accepted", resultRun.ID, "", "", started, tenant.RequestIDFromContext(ctx))
+	}
 	if s.afterCreateCommit != nil {
 		if err := s.afterCreateCommit(); err != nil {
 			return nil, false, err
@@ -225,16 +232,21 @@ func (s *Service) Rerun(
 
 	var origWorkflowName, origEnvID, origDeploymentID string
 	var origInputRaw []byte
+	var payloadExpired bool
 	err := s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		return tx.QueryRow(ctx, `SELECT workflow_name, environment_id::text, deployment_id::text, input
+		return tx.QueryRow(ctx, `SELECT workflow_name, environment_id::text, deployment_id::text, input, payload_expired_at IS NOT NULL
 			FROM runs WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).
-			Scan(&origWorkflowName, &origEnvID, &origDeploymentID, &origInputRaw)
+			Scan(&origWorkflowName, &origEnvID, &origDeploymentID, &origInputRaw, &payloadExpired)
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, false, ErrRunNotFound
 		}
 		return nil, false, fmt.Errorf("lookup original run for rerun: %w", err)
+	}
+
+	if payloadExpired && explicitInput == nil {
+		return nil, false, ErrRunPayloadExpired
 	}
 
 	depToUse := &origDeploymentID
@@ -269,9 +281,10 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 		}
 
 		var lastEventSeq int64
+		var payloadExpired bool
 		var rawOutput, rawError []byte
-		err = tx.QueryRow(ctx, `SELECT last_event_sequence, output, reason_code FROM runs
-			WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).Scan(&lastEventSeq, &rawOutput, &run.ReasonCode)
+		err = tx.QueryRow(ctx, `SELECT last_event_sequence, output, reason_code, payload_expired_at IS NOT NULL FROM runs
+			WHERE id = $1::uuid AND organization_id = $2::uuid`, runID, orgID).Scan(&lastEventSeq, &rawOutput, &run.ReasonCode, &payloadExpired)
 		if err != nil {
 			return err
 		}
@@ -560,6 +573,7 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 		}
 
 		snapshot = &RunSnapshotDTO{
+			PayloadExpired:          payloadExpired,
 			RunDTO:                  *run,
 			LastEventSequence:       lastEventSeq,
 			Steps:                   steps,
@@ -580,6 +594,19 @@ func (s *Service) GetRun(ctx context.Context, orgID, runID string) (*RunSnapshot
 }
 
 func (s *Service) ListRuns(ctx context.Context, orgID, envParam string, cursor *string, limit int) (*RunListResponseDTO, error) {
+	return s.ListRunsFiltered(ctx, orgID, envParam, cursor, limit, RunFilters{})
+}
+
+type RunFilters struct {
+	FailedOnly    bool
+	ReasonCode    string
+	DeploymentID  *string
+	WorkerID      *string
+	CreatedFrom   *time.Time
+	CreatedBefore *time.Time
+}
+
+func (s *Service) ListRunsFiltered(ctx context.Context, orgID, envParam string, cursor *string, limit int, filters RunFilters) (*RunListResponseDTO, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
@@ -595,38 +622,39 @@ func (s *Service) ListRuns(ctx context.Context, orgID, envParam string, cursor *
 	var nextCursor *string
 
 	err = s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		var rows pgx.Rows
-		var qErr error
+		var before *time.Time
+		var beforeID *string
 		if cursor != nil && *cursor != "" {
 			cursorTime, cursorID, err := decodeCursor(*cursor)
 			if err != nil {
 				return ErrInvalidCursor
 			}
-			query := `
-				SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
-					r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
-					r.created_at, r.deadline_at
-				FROM runs r
-				JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
-				WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
-					AND (r.created_at < $3 OR (r.created_at = $3 AND r.id < $4::uuid))
-				ORDER BY r.created_at DESC, r.id DESC
-				LIMIT $5
-			`
-			rows, qErr = tx.Query(ctx, query, orgID, env.ID, cursorTime, cursorID, limit+1)
-		} else {
-			query := `
-				SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
-					r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
-					r.created_at, r.deadline_at
-				FROM runs r
-				JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
-				WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
-				ORDER BY r.created_at DESC, r.id DESC
-				LIMIT $3
-			`
-			rows, qErr = tx.Query(ctx, query, orgID, env.ID, limit+1)
+			before, beforeID = &cursorTime, &cursorID
 		}
+		rows, qErr := tx.Query(ctx, `
+			SELECT r.id::text, r.organization_id::text, e.project_id::text, r.environment_id::text,
+				r.workflow_name, r.deployment_id::text, r.status, r.reason_code, r.revision,
+				r.created_at, r.deadline_at
+			FROM runs r
+			JOIN environments e ON e.id = r.environment_id AND e.organization_id = r.organization_id
+			WHERE r.organization_id = $1::uuid AND r.environment_id = $2::uuid
+			  AND (NOT $3::boolean OR r.status = 'FAILED')
+			  AND ($4::text = '' OR r.reason_code = $4)
+			  AND ($5::uuid IS NULL OR r.deployment_id = $5)
+			  AND ($7::timestamptz IS NULL OR r.created_at >= $7)
+			  AND ($8::timestamptz IS NULL OR r.created_at < $8)
+			  AND ($9::timestamptz IS NULL OR (r.created_at, r.id) < ($9, $10::uuid))
+			  AND ($6::uuid IS NULL OR EXISTS (
+				SELECT 1 FROM run_steps rs
+				JOIN task_attempts a ON a.organization_id=rs.organization_id AND a.step_id=rs.id
+				JOIN worker_sessions ws ON ws.organization_id=a.organization_id AND ws.id=a.session_id
+				WHERE rs.organization_id=r.organization_id AND rs.run_id=r.id
+				  AND ws.environment_id=r.environment_id AND ws.worker_id=$6
+			  ))
+			ORDER BY r.created_at DESC, r.id DESC
+			LIMIT $11
+		`, orgID, env.ID, filters.FailedOnly, filters.ReasonCode, filters.DeploymentID, filters.WorkerID,
+			filters.CreatedFrom, filters.CreatedBefore, before, beforeID, limit+1)
 		if qErr != nil {
 			return fmt.Errorf("query runs: %w", qErr)
 		}
@@ -1191,10 +1219,15 @@ func (s *Service) GetRunEventRetentionBounds(ctx context.Context, orgID, runID s
 	err = s.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
 		var minS, maxS *int64
 		qErr := tx.QueryRow(ctx, `
-			SELECT MIN(sequence), MAX(sequence)
-			FROM run_events
-			WHERE organization_id = $1::uuid AND run_id = $2::uuid
+			SELECT CASE WHEN r.payload_expired_at IS NOT NULL THEN r.last_event_sequence + 1 ELSE MIN(e.sequence) END,
+			       COALESCE(MAX(e.sequence), r.last_event_sequence)
+			FROM runs r LEFT JOIN run_events e ON e.organization_id = r.organization_id AND e.run_id = r.id
+			WHERE r.organization_id = $1::uuid AND r.id = $2::uuid
+			GROUP BY r.id
 		`, orgID, runID).Scan(&minS, &maxS)
+		if errors.Is(qErr, pgx.ErrNoRows) {
+			return ErrRunNotFound
+		}
 		if qErr != nil {
 			return qErr
 		}

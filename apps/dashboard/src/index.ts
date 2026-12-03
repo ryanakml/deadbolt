@@ -91,6 +91,33 @@ if (typeof document !== "undefined") {
 
 function initDashboard(): void {
   const api = new DashboardApiClient();
+  const runFilterForm = document.getElementById(
+    "run-filters",
+  ) as HTMLFormElement | null;
+  const runListMore = document.getElementById(
+    "runs-load-more",
+  ) as HTMLButtonElement | null;
+  let runFilterParams = new URLSearchParams();
+  let runListRequest = 0;
+  runFilterForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = new FormData(runFilterForm);
+    runFilterParams = new URLSearchParams();
+    for (const key of ["reasonCode", "deploymentId", "workerId"]) {
+      const value = String(data.get(key) ?? "").trim();
+      if (value) runFilterParams.set(key, value);
+    }
+    if (data.has("failedOnly")) runFilterParams.set("failedOnly", "true");
+    for (const key of ["createdFrom", "createdBefore"]) {
+      const value = String(data.get(key) ?? "");
+      if (value) runFilterParams.set(key, new Date(value).toISOString());
+    }
+    void loadRunsList(api, getSelectedEnvironmentId(envSelection));
+  });
+  runFilterForm?.addEventListener("reset", () => {
+    runFilterParams = new URLSearchParams();
+    void loadRunsList(api, getSelectedEnvironmentId(envSelection));
+  });
   // Canonical environment selection for the active organization. The
   // selector value is always the environment UUID, never a bare name.
   const envSelection = createEnvironmentSelection();
@@ -174,6 +201,7 @@ function initDashboard(): void {
         loadWebhooksList(api, getSelectedEnvironmentId(envSelection));
       } else if (activeViewId === "settings-view") {
         loadApiKeysList(api, getSelectedEnvironmentId(envSelection));
+        void loadEnvironmentUsage(getSelectedEnvironmentId(envSelection));
       }
     });
   }
@@ -241,6 +269,8 @@ function initDashboard(): void {
       const orgId = currentSession?.active_organization_id ?? null;
       loadMembersList(api, orgId);
       loadApiKeysList(api, getSelectedEnvironmentId(envSelection));
+      void loadEnvironmentUsage(getSelectedEnvironmentId(envSelection));
+      void loadProjectDeletion(orgId);
     });
   }
 
@@ -623,27 +653,39 @@ function initDashboard(): void {
   async function loadRunsList(
     client: DashboardApiClient,
     envId: string | null,
+    cursor?: string,
   ): Promise<void> {
     const listContainer = document.getElementById("runs-table-body");
     if (!listContainer) return;
+    const request = ++runListRequest;
+    if (runListMore) runListMore.hidden = true;
     // Zero-environment (or not-yet-loaded) state is honest and issues no
     // protected request with an ambiguous/empty environment value.
     if (!envId) {
       renderEnvironmentEmptyState();
       return;
     }
-    listContainer.innerHTML =
-      '<tr><td colspan="5" class="loading">Loading workflow runs...</td></tr>';
+    if (!cursor) {
+      listContainer.innerHTML =
+        '<tr><td colspan="5" class="loading">Loading workflow runs...</td></tr>';
+    }
 
     try {
-      const resp = await client.listRuns(envId);
-      if (resp.items.length === 0) {
+      const resp = await client.listRuns(envId, cursor, 25, runFilterParams);
+      if (request !== runListRequest) return;
+      if (runListMore) {
+        runListMore.hidden = !resp.nextCursor;
+        runListMore.onclick = resp.nextCursor
+          ? () => void loadRunsList(client, envId, resp.nextCursor ?? undefined)
+          : null;
+      }
+      if (resp.items.length === 0 && !cursor) {
         listContainer.innerHTML =
           '<tr><td colspan="5" class="empty-state">No workflow runs found in this environment.</td></tr>';
         return;
       }
 
-      listContainer.innerHTML = "";
+      if (!cursor) listContainer.innerHTML = "";
       for (const run of resp.items) {
         const row = document.createElement("tr");
         row.innerHTML = `
@@ -653,18 +695,13 @@ function initDashboard(): void {
           <td>${run.reasonCode ? escapeHtml(run.reasonCode) : "-"}</td>
           <td>${new Date(run.createdAt).toLocaleString()}</td>
         `;
+        row
+          .querySelector(".inspect-link")
+          ?.addEventListener("click", () => inspectRun(run.id));
         listContainer.appendChild(row);
       }
-
-      listContainer.querySelectorAll(".inspect-link").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          const id = (e.currentTarget as HTMLElement).getAttribute(
-            "data-run-id",
-          );
-          if (id) inspectRun(id);
-        });
-      });
     } catch (err: unknown) {
+      if (request !== runListRequest) return;
       if (isUnauthorized(err)) {
         handleUnauthorized();
         return;
@@ -2014,6 +2051,183 @@ function initDashboard(): void {
     });
   }
 
+  async function loadProjectDeletion(orgId: string | null): Promise<void> {
+    const panel = document.getElementById("project-deletion");
+    const form = document.getElementById(
+      "project-deletion-form",
+    ) as HTMLFormElement | null;
+    const project = document.getElementById(
+      "project-deletion-project",
+    ) as HTMLSelectElement | null;
+    const mode = document.getElementById(
+      "project-deletion-mode",
+    ) as HTMLSelectElement | null;
+    const confirm = document.getElementById(
+      "project-deletion-confirm",
+    ) as HTMLInputElement | null;
+    const status = document.getElementById("project-deletion-status");
+    const submit = form?.querySelector(
+      "button[type=submit]",
+    ) as HTMLButtonElement | null;
+    if (!panel || !form || !project || !mode || !confirm || !status || !submit)
+      return;
+
+    const owner = currentSession?.memberships.some(
+      (m) =>
+        m.OrganizationID === orgId &&
+        m.Role === "Owner" &&
+        m.Status === "ACTIVE",
+    );
+    panel.classList.toggle("hidden", !owner);
+    if (!owner) return;
+
+    form.reset();
+    project.replaceChildren(new Option("Choose a project", ""));
+    submit.disabled = true;
+    status.textContent = "Loading projects…";
+    const sameOrganization = () =>
+      currentSession?.active_organization_id === orgId;
+    try {
+      const projects = await api.listProjects();
+      if (!sameOrganization()) return;
+      for (const item of projects) project.add(new Option(item.name, item.id));
+      submit.disabled = projects.length === 0;
+      status.textContent =
+        projects.length === 0 ? "No projects available." : "";
+    } catch {
+      if (sameOrganization())
+        status.textContent = "Projects could not be loaded.";
+      return;
+    }
+
+    let command: { identity: string; key: string } | undefined;
+    form.onchange = (event) => {
+      if (event.target !== project && event.target !== mode) return;
+      if (command?.identity !== `${project.value}/${mode.value}`) {
+        command = undefined;
+        confirm.checked = false;
+      }
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (
+        !project.value ||
+        !confirm.checked ||
+        (mode.value !== "WAIT" && mode.value !== "CANCEL")
+      )
+        return;
+      const projectId = project.value;
+      const disposition = mode.value;
+      const identity = `${projectId}/${disposition}`;
+      if (command?.identity !== identity)
+        command = { identity, key: newIdempotencyKey() };
+      submit.disabled = true;
+      project.disabled = true;
+      mode.disabled = true;
+      status.textContent = "Archiving the deletion request…";
+      try {
+        const result = await api.requestProjectDeletion(
+          projectId,
+          disposition,
+          command.key,
+        );
+        if (!sameOrganization()) return;
+        status.textContent =
+          result.status === "PURGED"
+            ? "Project deleted."
+            : `Deletion requested. Purge due by ${new Date(result.purgeDueAt).toLocaleString()}.`;
+        project.querySelectorAll("option").forEach((item) => {
+          if (item.value === projectId) item.remove();
+        });
+        form.reset();
+        command = undefined;
+      } catch (error) {
+        if (sameOrganization())
+          status.textContent =
+            error instanceof Error ? error.message : "Project deletion failed.";
+      } finally {
+        project.disabled = false;
+        mode.disabled = false;
+        submit.disabled = project.options.length <= 1;
+      }
+    };
+  }
+
+  async function loadEnvironmentUsage(envId: string | null): Promise<void> {
+    const container = document.getElementById("environment-usage");
+    if (!container) return;
+    if (!envId) {
+      container.textContent = "Select an environment to see usage and limits.";
+      return;
+    }
+    container.textContent = "Loading usage…";
+    try {
+      const report = await api.getEnvironmentUsage(envId);
+      if (envId !== getSelectedEnvironmentId(envSelection)) return;
+      const amount = (value: number) => value.toLocaleString();
+      const bytes = (value: number) => {
+        if (value >= 2 ** 30) return `${amount(value / 2 ** 30)} GiB`;
+        if (value >= 2 ** 20) return `${amount(value / 2 ** 20)} MiB`;
+        if (value >= 2 ** 10) return `${amount(value / 2 ** 10)} KiB`;
+        return `${amount(value)} B`;
+      };
+      const { limits, meters, retentionDays } = report;
+      const details = (rows: [string, string][]) =>
+        `<dl>${rows.map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value)}</dd>`).join("")}</dl>`;
+      container.innerHTML = `
+        <h4>Recorded usage over ${amount(retentionDays.usage)} days</h4>
+        ${details([
+          ["Accepted runs", amount(meters.RUN_ACCEPTED)],
+          ["Task attempts", amount(meters.TASK_ATTEMPT)],
+          ["Task execution", `${amount(meters.TASK_EXECUTION_MS)} ms`],
+          ["Artifact bytes finalized", bytes(meters.ARTIFACT_BYTES_FINALIZED)],
+          ["Task log bytes accepted", bytes(meters.TASK_LOG_BYTES)],
+          [
+            "Artifact storage reserved",
+            `${bytes(report.reservedStorageBytes)} of ${bytes(limits.artifactStorageBytes)}`,
+          ],
+        ])}
+        <h4>Environment limits (${escapeHtml(report.limitVersion)})</h4>
+        ${details([
+          ["Nodes per workflow", amount(limits.workflowNodes)],
+          ["Concurrent attempts", amount(limits.concurrentAttempts)],
+          ["Nonterminal runs", amount(limits.nonterminalRuns)],
+          [
+            "Create-run rate",
+            `${amount(limits.createRunsPerSecond)}/s, burst ${amount(limits.createRunBurst)}`,
+          ],
+          ["Worker sessions", amount(limits.workerSessions)],
+          ["Inline JSON", bytes(limits.inlinePayloadBytes)],
+          ["Artifact object", bytes(limits.artifactObjectBytes)],
+          [
+            "Task logs",
+            `${bytes(limits.attemptLogBytes)} per attempt, ${bytes(limits.logLineBytes)} per line`,
+          ],
+          [
+            "Task attempts",
+            `${amount(limits.defaultTaskAttempts)} by default, maximum ${amount(limits.taskAttempts)}`,
+          ],
+          ["Active schedules", amount(limits.activeSchedules)],
+          ["Events per run", amount(limits.runEvents)],
+        ])}
+        <h4>Retention</h4>
+        ${details([
+          [
+            "Run payload, history, referenced artifacts and replay keys",
+            `While active and ${amount(retentionDays.terminalRun)} days after completion`,
+          ],
+          ["Task logs", `${amount(retentionDays.taskLogs)} days`],
+          ["Audit events", `${amount(retentionDays.audit)} days`],
+          ["Usage records", `${amount(retentionDays.usage)} days`],
+        ])}
+      `;
+    } catch (error) {
+      if (envId !== getSelectedEnvironmentId(envSelection)) return;
+      container.textContent =
+        error instanceof Error ? error.message : "Usage could not be loaded.";
+    }
+  }
+
   async function loadMembersList(
     client: DashboardApiClient,
     orgId: string | null,
@@ -3141,6 +3355,8 @@ function initDashboard(): void {
             ? `<div class="termination-banner" role="status">${escapeHtml(banner)}</div>`
             : "";
         })()}
+
+        ${snap.payloadExpired ? `<p role="status" class="text-muted">Run payload and event history expired 30 days after completion.</p>` : ""}
 
         ${renderApprovalsPanel(api, snap)}
 

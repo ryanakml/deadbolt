@@ -69,7 +69,11 @@ func (h *HTTPHandler) RequireWorkerSession(next http.HandlerFunc) http.HandlerFu
 				h.writeError(w, r, http.StatusUnauthorized, "SESSION_EXPIRED", "Session has expired", false)
 				return
 			}
-			h.writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid session token", false)
+			if errors.Is(err, ErrUnauthorized) {
+				h.writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid session token", false)
+				return
+			}
+			h.writeError(w, r, http.StatusServiceUnavailable, "AUTHENTICATION_UNAVAILABLE", "Worker session verification is unavailable", true)
 			return
 		}
 
@@ -112,6 +116,10 @@ func (h *HTTPHandler) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.service.EnrollWorker(r.Context(), &req)
 	if err != nil {
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			h.writeError(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot admit this worker.", false)
+			return
+		}
 		if errors.Is(err, ErrSessionQuotaExceeded) {
 			w.Header().Set("Retry-After", "60")
 			h.writeError(w, r, http.StatusTooManyRequests, "SESSION_QUOTA_EXCEEDED", "Environment has reached the worker session limit", false)
@@ -147,6 +155,10 @@ func (h *HTTPHandler) HandleSession(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.service.CreateSession(r.Context(), &req)
 	if err != nil {
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			h.writeError(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot admit this worker.", false)
+			return
+		}
 		if errors.Is(err, ErrSessionQuotaExceeded) {
 			w.Header().Set("Retry-After", "60")
 			h.writeError(w, r, http.StatusTooManyRequests, "SESSION_QUOTA_EXCEEDED", "Environment has reached the worker session limit", false)
@@ -420,6 +432,10 @@ func (h *HTTPHandler) HandleCreateEnrollmentToken(w http.ResponseWriter, r *http
 
 	tokenInfo, err := h.service.CreateEnrollmentToken(r.Context(), caller.OrganizationID, envID, in.Pool, actorID)
 	if err != nil {
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			h.writeError(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot admit this worker.", false)
+			return
+		}
 		h.writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), true)
 		return
 	}

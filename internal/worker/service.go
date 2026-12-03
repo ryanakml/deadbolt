@@ -8,13 +8,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Ryanakml/Deadbolt/internal/limits"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
+	"github.com/Ryanakml/Deadbolt/internal/tenant"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
-	MaxLogLineSizeBytes    = 16 * 1024   // 16 KiB per line bound (Blueprint / F-25)
-	MaxAttemptLogSizeBytes = 1024 * 1024 // 1 MiB per attempt cumulative budget
+	MaxLogLineSizeBytes    = limits.LogLineBytes
+	MaxAttemptLogSizeBytes = limits.AttemptLogBytes
 )
 
 type DeploymentReconciler interface {
@@ -61,6 +63,9 @@ func (s *Service) CreateEnrollmentToken(ctx context.Context, orgID, envID, poolN
 	var expiresAt time.Time
 
 	err = s.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		if err := tenant.CheckEnvironmentAdmission(ctx, tx, orgID, envID); err != nil {
+			return err
+		}
 		query := `INSERT INTO worker_enrollments (organization_id, environment_id, token_hash, pool_name, expires_at, created_by)
 		          VALUES ($1::uuid, $2::uuid, $3, $4, clock_timestamp()+INTERVAL '10 minutes', ($5)::uuid)
 		          RETURNING expires_at`
@@ -169,7 +174,7 @@ func (s *Service) EnrollWorker(ctx context.Context, req *EnrollRequestDTO) (*Ses
 	var sessionExpiresAt time.Time
 
 	err = s.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		if err := lockEnvironmentAdmission(ctx, tx, orgID, envID); err != nil {
+		if err := lockEnvironmentAdmission(ctx, tx, orgID, envID, false); err != nil {
 			return err
 		}
 		if err := enforceWorkerSessionQuota(ctx, tx, orgID, envID); err != nil {
@@ -269,7 +274,7 @@ func (s *Service) CreateSession(ctx context.Context, req *SessionRequestDTO) (*S
 	err = s.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
 		// Admission is locked before fencing attempts/sessions so reconnects
 		// cannot race the per-environment worker-session cap.
-		if err := lockEnvironmentAdmission(ctx, tx, orgID, envID); err != nil {
+		if err := lockEnvironmentAdmission(ctx, tx, orgID, envID, true); err != nil {
 			return err
 		}
 		if fencer, ok := s.engine.(SessionFencer); ok && fencer != nil {
@@ -324,13 +329,16 @@ func (s *Service) CreateSession(ctx context.Context, req *SessionRequestDTO) (*S
 	}, nil
 }
 
-func lockEnvironmentAdmission(ctx context.Context, tx storage.Tx, orgID, envID string) error {
-	var lockedID string
-	if err := tx.QueryRow(ctx, `SELECT environment_id::text
+func lockEnvironmentAdmission(ctx context.Context, tx storage.Tx, orgID, envID string, existingWorker bool) error {
+	var deletionMode *string
+	if err := tx.QueryRow(ctx, `SELECT project_deletion_mode
 		FROM environment_admissions
 		WHERE environment_id=$1::uuid AND organization_id=$2::uuid
-		FOR UPDATE`, envID, orgID).Scan(&lockedID); err != nil {
+		FOR UPDATE`, envID, orgID).Scan(&deletionMode); err != nil {
 		return fmt.Errorf("lock environment admission: %w", err)
+	}
+	if deletionMode != nil && (!existingWorker || *deletionMode != tenant.ProjectDeletionWait) {
+		return tenant.ErrProjectDeleting
 	}
 	return nil
 }
@@ -406,7 +414,7 @@ func (s *Service) PollAssignments(ctx context.Context, sessionCtx *WorkerSession
 	if workerStatus != "ACTIVE" {
 		return &PollResponseDTO{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID, Assignments: []AssignmentDTO{}}, nil
 	}
-	if err := s.advertiseDeployments(ctx, sessionCtx, req.DeploymentDigests); err != nil {
+	if err := s.advertiseDeployments(ctx, sessionCtx, req.DeploymentDigests, req.AvailableSlots); err != nil {
 		return nil, err
 	}
 	if s.deployments != nil {
@@ -438,11 +446,15 @@ func (s *Service) PollAssignments(ctx context.Context, sessionCtx *WorkerSession
 	}
 }
 
-func (s *Service) advertiseDeployments(ctx context.Context, sessionCtx *WorkerSessionContext, digests []string) error {
+func (s *Service) advertiseDeployments(ctx context.Context, sessionCtx *WorkerSessionContext, digests []string, slots int) error {
 	return s.pool.WithTenantTx(ctx, sessionCtx.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE workers SET last_seen_at = clock_timestamp()
 			WHERE id=$1::uuid AND organization_id=$2::uuid`, sessionCtx.WorkerID, sessionCtx.OrganizationID); err != nil {
 			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE worker_sessions SET last_poll_at = clock_timestamp(), advertised_slots = $3
+			WHERE id=$1::uuid AND organization_id=$2::uuid`, sessionCtx.SessionID, sessionCtx.OrganizationID, min(max(0, slots), limits.ConcurrentAttempts)); err != nil {
+			return fmt.Errorf("record worker poll availability: %w", err)
 		}
 		// A poll's DeploymentDigests is the session's CURRENT advertised bundle
 		// set, not an append-only history. Replace persisted compatibility

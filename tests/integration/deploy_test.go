@@ -23,6 +23,7 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/scheduling"
 	"github.com/Ryanakml/Deadbolt/internal/storage"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
+	"github.com/Ryanakml/Deadbolt/tests/fixtures/externaleffect"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -659,8 +660,15 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=s",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock_cli_client_id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("0", 64),
 		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:1111222233334444555566667777888899990000aaaaabbbbbcccccdddddeeeee",
 	}
+	cmdMissingKey := exec.Command("/bin/bash", "../../scripts/rollback-staging.sh")
+	cmdMissingKey.Env = append(append([]string(nil), cmdWithConfig.Env...), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=")
+	if out, err := cmdMissingKey.CombinedOutput(); err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY is missing") {
+		t.Fatalf("expected rollback preflight to reject an empty webhook key: %v\n%s", err, out)
+	}
+
 	out, err := cmdWithConfig.CombinedOutput()
 	outputStr := string(out)
 
@@ -669,6 +677,97 @@ func TestDeploymentScriptsGuards(t *testing.T) {
 	}
 	if !strings.Contains(outputStr, "No previous release recorded") {
 		t.Fatalf("expected 'No previous release recorded' error message, got: %s", outputStr)
+	}
+}
+
+func TestStagingWebhookKeyFormatPreflight(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "staging.env")
+	if err := os.WriteFile(config, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	fixtureEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"DEADBOLT_CONFIG_FILE=" + config,
+		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
+		"DATABASE_URL=postgres://deadbolt_runtime:runtime@localhost:5432/mock",
+		"MIGRATOR_DATABASE_URL=postgres://deadbolt_migrator:migrator@localhost:5432/mock",
+		"SYSTEM_DATABASE_URL=postgres://deadbolt_system:system@localhost:5432/mock",
+		"DEADBOLT_DB_ADMIN_PASSWORD=admin",
+		"DEADBOLT_MIGRATOR_PASSWORD=migrator",
+		"DEADBOLT_RUNTIME_PASSWORD=runtime",
+		"DEADBOLT_SYSTEM_PASSWORD=system",
+		"DEADBOLT_OIDC_ISSUER=https://mock-issuer.example",
+		"DEADBOLT_OIDC_CLIENT_ID=mock-client",
+		"DEADBOLT_OIDC_CLIENT_SECRET=mock-secret",
+		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli",
+		"DEADBOLT_STORAGE_S3_BUCKET=mock-bucket",
+		"DEADBOLT_IMAGE=ghcr.io/ryanakml/deadbolt/control-plane@sha256:" + strings.Repeat("1", 64),
+		"DEADBOLT_POSTGRES_IMAGE=ghcr.io/ryanakml/deadbolt/postgres@sha256:" + strings.Repeat("2", 64),
+	}
+
+	for _, name := range []string{"deploy-staging", "bootstrap-staging-cluster", "rollback-staging"} {
+		t.Run(name, func(t *testing.T) {
+			for _, invalid := range []string{strings.Repeat("A", 63), strings.Repeat("z", 64), strings.Repeat("é", 32)} {
+				cmd := exec.Command("/bin/bash", "../../scripts/"+name+".sh")
+				cmd.Env = append(fixtureEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+invalid)
+				out, err := cmd.CombinedOutput()
+				if err == nil || !strings.Contains(string(out), "DEADBOLT_WEBHOOK_ENCRYPTION_KEY must be 32 raw bytes or 64 hexadecimal characters") {
+					t.Fatalf("expected malformed key to fail in preflight: %v\n%s", err, out)
+				}
+				if strings.Contains(string(out), invalid) {
+					t.Fatal("preflight leaked the supplied key")
+				}
+			}
+		})
+	}
+
+	for _, valid := range []string{strings.Repeat("z", 32), strings.Repeat("é", 16), strings.Repeat("Af", 32)} {
+		cmd := exec.Command("/bin/bash", "-c", "source ../../scripts/lib/staging-webhook-key.sh; validate_staging_webhook_key")
+		cmd.Env = []string{"DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + valid}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("expected valid key format to pass: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestRunningStagingSlotsRequireCompatibleWebhookKey(t *testing.T) {
+	const fixture = `
+source ../../scripts/lib/staging-webhook-key.sh
+docker() {
+  case "$1" in
+    ps)
+      if [[ "$FIXTURE_MODE" == unavailable ]]; then return 1; fi
+      printf '%s\n' unrelated-container
+      if [[ "$FIXTURE_MODE" != stopped ]]; then
+        printf '%s\n' deadbolt-staging-control-plane-blue deadbolt-staging-control-plane-green
+      fi
+      ;;
+    inspect)
+      if [[ "$4" == deadbolt-staging-control-plane-blue ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$4" != deadbolt-staging-control-plane-green ]]; then
+        return 1
+      elif [[ "$FIXTURE_MODE" == mismatch ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s\n.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$FIXTURE_MODE" == compatible ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      fi
+      ;;
+  esac
+}
+check_running_staging_webhook_keys
+`
+	for _, mode := range []string{"compatible", "stopped", "implicit", "mismatch", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command("/bin/bash", "-c", fixture)
+			cmd.Env = []string{"FIXTURE_MODE=" + mode, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("a", 32)}
+			output, err := cmd.CombinedOutput()
+			wantPass := mode == "compatible" || mode == "stopped"
+			if (err == nil) != wantPass || len(output) != 0 {
+				t.Fatalf("unexpected running-slot check result: %v, output length=%d", err, len(output))
+			}
+		})
 	}
 }
 
@@ -1352,6 +1451,7 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	out, err := cmd.CombinedOutput()
@@ -1360,11 +1460,9 @@ func TestStagingComposeCandidateImageInterpolation(t *testing.T) {
 	}
 }
 
-// TestStagingSlotsReceiveCLIOIDCClientID proves both staging control-plane
-// slots receive DEADBOLT_OIDC_CLI_CLIENT_ID (the public CLI PKCE client,
-// distinct from the browser BFF client) and that Compose fails closed when
-// it is missing, so hosted CLI login can never deploy against slots without it.
-func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
+// TestStagingSlotsReceiveRequiredConfig verifies that both slots require the
+// public CLI PKCE client and the webhook encryption key before rollout.
+func TestStagingSlotsReceiveRequiredConfig(t *testing.T) {
 	composeBytes, err := os.ReadFile("../../deploy/compose/docker-compose.staging.yml")
 	if err != nil {
 		t.Fatalf("failed to read staging compose: %v", err)
@@ -1396,20 +1494,28 @@ func TestStagingSlotsReceiveCLIOIDCClientID(t *testing.T) {
 		return string(out), err
 	}
 
-	// Missing CLI client ID must fail closed before an incomplete deployment starts.
-	if out, err := composeConfig(); err == nil {
+	key := strings.Repeat("0", 64)
+	keyEnv := "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + key
+	clientEnv := "DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id"
+	if out, err := composeConfig(keyEnv, "DEADBOLT_OIDC_CLI_CLIENT_ID="); err == nil {
 		t.Fatalf("expected staging Compose config to fail without DEADBOLT_OIDC_CLI_CLIENT_ID, succeeded:\n%s", out)
 	} else if !strings.Contains(out, "DEADBOLT_OIDC_CLI_CLIENT_ID") {
 		t.Fatalf("expected missing-variable error to name DEADBOLT_OIDC_CLI_CLIENT_ID, got:\n%s", out)
 	}
 
-	// Provided CLI client ID must reach both rendered slots.
-	rendered, err := composeConfig("DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id")
+	if out, err := composeConfig(clientEnv, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY="); err == nil || !strings.Contains(out, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY") {
+		t.Fatalf("expected staging Compose to reject an empty webhook key: %v\n%s", err, out)
+	}
+
+	rendered, err := composeConfig(clientEnv, keyEnv)
 	if err != nil {
 		t.Fatalf("expected staging Compose config with CLI client ID to succeed: %v\n%s", err, rendered)
 	}
 	if got := strings.Count(rendered, "DEADBOLT_OIDC_CLI_CLIENT_ID: mock-cli-client-id"); got != 2 {
 		t.Fatalf("expected rendered CLI client ID in both slots, found %d occurrence(s)", got)
+	}
+	if got := strings.Count(rendered, `DEADBOLT_WEBHOOK_ENCRYPTION_KEY: "`+key+`"`); got != 2 {
+		t.Fatalf("expected rendered webhook key in both slots, found %d occurrence(s)", got)
 	}
 }
 
@@ -2013,6 +2119,7 @@ func TestRollbackStagingImmutableEdgeSafety(t *testing.T) {
 		"DEADBOLT_OIDC_CLIENT_ID=mock-client-id",
 		"DEADBOLT_OIDC_CLIENT_SECRET=mock-client-secret",
 		"DEADBOLT_OIDC_CLI_CLIENT_ID=mock-cli-client-id",
+		"DEADBOLT_WEBHOOK_ENCRYPTION_KEY="+strings.Repeat("0", 64),
 		"DEADBOLT_STAGING_DOMAIN=staging.example.test",
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -2254,7 +2361,7 @@ wait_for_tenant_route_edge_smoke staging.example.test
 }
 
 // TestRecurringBaseBackupAndRetention verifies Item 2:
-// take-base-backup.sh exists, is executable, performs base backup, enforces strict 14-backup retention,
+// take-base-backup.sh exists, is executable, performs base backup, verifies 30-day backup and WAL expiration,
 // fails closed if switched WAL is not visible, and executes backup readiness verification.
 func TestRecurringBaseBackupAndRetention(t *testing.T) {
 	scriptPath := "../../scripts/take-base-backup.sh"
@@ -2272,8 +2379,31 @@ func TestRecurringBaseBackupAndRetention(t *testing.T) {
 	}
 	scriptStr := string(content)
 
-	if !strings.Contains(scriptStr, "MAX_RETAINED_BASE_BACKUPS") || !strings.Contains(scriptStr, "14") {
-		t.Fatalf("expected take-base-backup.sh to enforce 14-backup retention")
+	if !strings.Contains(scriptStr, "BACKUP_RETENTION_DAYS=30") || !strings.Contains(scriptStr, "get-bucket-lifecycle-configuration") {
+		t.Fatalf("expected take-base-backup.sh to verify 30-day backup retention")
+	}
+	policy, err := os.ReadFile("../../deploy/backup-lifecycle.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lifecycle struct {
+		Rules []struct {
+			Status     string
+			Filter     struct{ Prefix string }
+			Expiration struct{ Days int }
+		}
+	}
+	if err := json.Unmarshal(policy, &lifecycle); err != nil {
+		t.Fatal(err)
+	}
+	expiry := map[string]int{}
+	for _, rule := range lifecycle.Rules {
+		if rule.Status == "Enabled" {
+			expiry[rule.Filter.Prefix] = rule.Expiration.Days
+		}
+	}
+	if expiry["postgres/basebackups/"] != 30 || expiry["postgres/wal/"] != 30 || len(expiry) != 2 {
+		t.Fatalf("unexpected backup lifecycle: %v", expiry)
 	}
 	if !strings.Contains(scriptStr, "pg_basebackup") {
 		t.Fatalf("expected take-base-backup.sh to execute pg_basebackup")
@@ -2446,8 +2576,7 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	// 3. Live isolated restore drill if Docker daemon is available
 	dockerErr := exec.Command("docker", "info").Run()
 	if dockerErr != nil {
-		t.Logf("Docker daemon is not accessible on test runner (%v); live container drill validated via contracts and dry run", dockerErr)
-		return
+		t.Skipf("physical recovery drill requires Docker: %v", dockerErr)
 	}
 
 	t.Log("Docker daemon is available: executing live container recovery drill...")
@@ -2460,20 +2589,26 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	}
 	_ = os.Chmod(filepath.Join(archiveDir, "basebackups"), 0777)
 
-	sourceContainer := "deadbolt-test-drill-source"
-	_ = exec.Command("docker", "rm", "-f", sourceContainer).Run()
+	sourceContainer := fmt.Sprintf("deadbolt-test-drill-source-%d", time.Now().UnixNano())
 
 	// Spin up source postgres container to produce base backup + WAL
+
+	archiveScript, err := filepath.Abs("../../scripts/archive-wal.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	startSourceCmd := exec.Command("docker", "run", "-d",
 		"--name", sourceContainer,
 		"-e", "POSTGRES_PASSWORD=testpass",
 		"-e", "POSTGRES_USER=deadbolt_admin",
 		"-e", "POSTGRES_DB=deadbolt_staging",
+		"-e", "DEADBOLT_WAL_ARCHIVE_DIR=/wal_archive",
+		"-v", archiveScript+":/test/archive-wal.sh:ro",
 		"-v", archiveDir+":/wal_archive",
 		"postgres:18-bookworm",
 		"-c", "wal_level=replica",
 		"-c", "archive_mode=on",
-		"-c", "archive_command=cp %p /wal_archive/%f && chmod 666 /wal_archive/%f",
+		"-c", "archive_command=/bin/bash /test/archive-wal.sh %p %f",
 	)
 	if out, err := startSourceCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to start source postgres container: %v, %s", err, string(out))
@@ -2518,6 +2653,44 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 		t.Fatalf("failed to insert wal record: %v, %s", err, string(out))
 	}
 
+	readDatabaseTime := func() time.Time {
+		t.Helper()
+		raw := commandOutput(t, "", "docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-t", "-A", "-c",
+			`SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`)
+		value, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	recoveryPoint := readDatabaseTime()
+	ledgerDir := t.TempDir()
+	provider, err := externaleffect.NewFixture(ledgerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	effectResponse, err := client.Post(provider.URL()+"/v1/effects/execute", "application/json",
+		strings.NewReader(`{"idempotencyKey":"physical-restore-effect","action":"CHARGE_CUSTOMER","payload":{"amount":5000}}`))
+	if err != nil {
+		provider.Close()
+		t.Fatal(err)
+	}
+	var effect externaleffect.Record
+	decodeErr := json.NewDecoder(effectResponse.Body).Decode(&effect)
+	effectResponse.Body.Close()
+	provider.Close()
+	if effectResponse.StatusCode != http.StatusOK || decodeErr != nil || effect.Duplicate {
+		t.Fatalf("apply independent effect after the restore point: HTTP %d duplicate=%t err=%v",
+			effectResponse.StatusCode, effect.Duplicate, decodeErr)
+	}
+	commandOutput(t, "", "docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-v", "ON_ERROR_STOP=1", "-c",
+		"INSERT INTO drill_verification VALUES (3, 'post_recovery_effect_ack')")
+	incidentAt := readDatabaseTime()
+	if !incidentAt.After(recoveryPoint) {
+		t.Fatalf("incident time must follow recovery point: %s <= %s", incidentAt, recoveryPoint)
+	}
+
 	// Switch WAL so the WAL segment containing the committed insert is archived
 	switchedOut, err := exec.Command("docker", "exec", sourceContainer, "psql", "-U", "deadbolt_admin", "-d", "deadbolt_staging", "-t", "-A", "-c", "SELECT pg_walfile_name(pg_switch_wal());").CombinedOutput()
 	if err != nil {
@@ -2549,14 +2722,16 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	}
 
 	// Execute restore-staging-db.sh in default --drill mode (DEADBOLT_POSTGRES_IMAGE resolved standalone from release state)
-	drillCmd := exec.Command("/bin/bash", scriptPath, "--drill")
+	drillCmd := exec.Command("/bin/bash", scriptPath, "--drill", "--target-time", recoveryPoint.Format(time.RFC3339Nano))
 	drillCmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"RELEASE_DIR=" + drillReleaseDir,
 		"DEADBOLT_WAL_ARCHIVE_DIR=" + archiveDir,
 		"DEADBOLT_DB_ADMIN_PASSWORD=testpass",
 	}
+	restoreStarted := time.Now()
 	drillOut, drillErr := drillCmd.CombinedOutput()
+	restoreElapsed := time.Since(restoreStarted)
 	if drillErr != nil {
 		t.Fatalf("isolated restore drill failed: %v\nOutput: %s", drillErr, string(drillOut))
 	}
@@ -2566,7 +2741,28 @@ func TestDatabasePointInTimeRecoveryDrill(t *testing.T) {
 	if !strings.Contains(string(drillOut), "Verified WAL replayed record") {
 		t.Fatalf("expected replayed WAL verification, got: %s", string(drillOut))
 	}
-	t.Log("Live container restore drill passed: WAL archives successfully replayed to consistent primary state.")
+	if !strings.Contains(string(drillOut), "Verified physical recovery target excluded post-target fixture records") {
+		t.Fatalf("expected evidence of the physical recovery boundary, got: %s", drillOut)
+	}
+	reopened, err := externaleffect.NewFixture(ledgerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	ledgerResponse, err := client.Get(reopened.URL() + "/v1/effects/ledger")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledgerResponse.Body.Close()
+	var ledger []externaleffect.Record
+	if err := json.NewDecoder(ledgerResponse.Body).Decode(&ledger); err != nil || ledgerResponse.StatusCode != http.StatusOK ||
+		len(ledger) != 1 || ledger[0].IdempotencyKey != effect.IdempotencyKey ||
+		!ledger[0].ExecutedAt.Equal(effect.ExecutedAt) {
+		t.Fatalf("independent provider ledger did not retain the original effect: HTTP %d count=%d err=%v",
+			ledgerResponse.StatusCode, len(ledger), err)
+	}
+	t.Logf("Local physical restore window=%s, isolated restore elapsed=%s; independent provider effect still present",
+		incidentAt.Sub(recoveryPoint), restoreElapsed)
 }
 
 // TestDeployToRollbackPostgresImageProvenance verifies Finding 1 from Follow-up Audit #5:
@@ -3265,16 +3461,22 @@ func TestDatabasePointInTimeRecoveryDrillRemoteS3(t *testing.T) {
 	localArchiveDir := t.TempDir()
 	_ = os.Chmod(localArchiveDir, 0777)
 
+	archiveScript, err := filepath.Abs("../../scripts/archive-wal.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
 	startSourceCmd := exec.Command("docker", "run", "-d",
 		"--name", sourceContainer,
 		"-e", "POSTGRES_PASSWORD=testpass",
 		"-e", "POSTGRES_USER=deadbolt_admin",
 		"-e", "POSTGRES_DB=deadbolt_staging",
+		"-e", "DEADBOLT_WAL_ARCHIVE_DIR=/wal_archive",
+		"-v", archiveScript+":/test/archive-wal.sh:ro",
 		"-v", localArchiveDir+":/wal_archive",
 		"postgres:18-bookworm",
 		"-c", "wal_level=replica",
 		"-c", "archive_mode=on",
-		"-c", "archive_command=cp %p /wal_archive/%f && chmod 666 /wal_archive/%f",
+		"-c", "archive_command=/bin/bash /test/archive-wal.sh %p %f",
 	)
 	if out, err := startSourceCmd.CombinedOutput(); err != nil {
 		t.Fatalf("failed to start source postgres container: %v, %s", err, string(out))

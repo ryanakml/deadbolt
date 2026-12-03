@@ -104,10 +104,18 @@ export class DashboardApiClient {
         }
         return res.json();
     }
-    async listRuns(environment, cursor, limit = 25) {
+    async getEnvironmentUsage(environmentId) {
+        const res = await apiFetch(`${this.baseUrl}/v1/environments/${encodeURIComponent(environmentId)}/usage`);
+        if (!res.ok) {
+            throw new Error(`Usage could not be loaded (HTTP ${res.status}).`);
+        }
+        return res.json();
+    }
+    async listRuns(environment, cursor, limit = 25, filters) {
         // environment MUST be the canonical environment UUID. Bare names that
         // exist in several projects are ambiguous and rejected server-side.
-        const params = new URLSearchParams({ environment });
+        const params = new URLSearchParams(filters);
+        params.set("environment", environment);
         if (cursor)
             params.set("cursor", cursor);
         if (limit)
@@ -527,6 +535,22 @@ export class DashboardApiClient {
         }
         const data = (await res.json());
         return data.projects ?? [];
+    }
+    async requestProjectDeletion(projectId, runDisposition, idempotencyKey) {
+        const res = await apiFetch(`${this.baseUrl}/v1/projects/${encodeURIComponent(projectId)}/deletion`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-CSRF-Token": readCsrfToken(),
+                "Idempotency-Key": idempotencyKey,
+            },
+            body: JSON.stringify({ runDisposition }),
+        });
+        if (!res.ok) {
+            const body = (await res.json().catch(() => ({})));
+            throw new Error(body.message ?? `Project deletion failed (HTTP ${res.status}).`);
+        }
+        return res.json();
     }
     // listProjectEnvironments lists one project's environments through the
     // existing public tenant API using the BFF session cookie.

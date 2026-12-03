@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
 	"github.com/Ryanakml/Deadbolt/internal/contracts"
 	"github.com/Ryanakml/Deadbolt/internal/recovery"
 	"github.com/Ryanakml/Deadbolt/internal/tenant"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type HTTPHandler struct {
@@ -118,7 +120,11 @@ func (h *HTTPHandler) CreateRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ErrWorkflowTooLarge) {
-			errJSON(w, r, http.StatusUnprocessableEntity, "WORKFLOW_TOO_LARGE", "Workflow exceeds the 50-node limit")
+			errJSON(w, r, http.StatusUnprocessableEntity, "WORKFLOW_TOO_LARGE", "Workflow exceeds the 200-node limit")
+			return
+		}
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			errJSON(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot accept new runs.")
 			return
 		}
 		if errors.Is(err, ErrRunQuotaExceeded) {
@@ -205,12 +211,20 @@ func (h *HTTPHandler) Rerun(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, r, http.StatusNotFound, "NOT_FOUND", "Run not found")
 			return
 		}
+		if errors.Is(err, ErrRunPayloadExpired) {
+			errJSON(w, r, http.StatusGone, "RUN_PAYLOAD_EXPIRED", "The original input has expired. Provide new input to rerun this workflow.")
+			return
+		}
 		if errors.Is(err, ErrIdempotencyConflict) {
 			errJSON(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD", "Idempotency key already used with different payload")
 			return
 		}
 		if errors.Is(err, ErrDeploymentNotFound) {
 			errJSON(w, r, http.StatusNotFound, "DEPLOYMENT_NOT_FOUND", "Specified deployment was not found")
+			return
+		}
+		if errors.Is(err, tenant.ErrProjectDeleting) {
+			errJSON(w, r, http.StatusConflict, "PROJECT_DELETING", "The project is closing and cannot accept new runs.")
 			return
 		}
 		if errors.Is(err, ErrRunQuotaExceeded) {
@@ -271,6 +285,56 @@ func (h *HTTPHandler) GetRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snapshot)
 }
 
+func parseRunFilters(query url.Values) (RunFilters, error) {
+	filters := RunFilters{ReasonCode: query.Get("reasonCode")}
+	switch query.Get("failedOnly") {
+	case "", "false":
+	case "true":
+		filters.FailedOnly = true
+	default:
+		return filters, errors.New("failedOnly must be true or false")
+	}
+	if len(filters.ReasonCode) > 100 {
+		return filters, errors.New("reasonCode exceeds 100 bytes")
+	}
+	for _, item := range []struct {
+		name        string
+		destination **string
+	}{
+		{"deploymentId", &filters.DeploymentID}, {"workerId", &filters.WorkerID},
+	} {
+		value := query.Get(item.name)
+		if value == "" {
+			continue
+		}
+		var id pgtype.UUID
+		if err := id.Scan(value); err != nil || !id.Valid {
+			return filters, fmt.Errorf("%s must be a UUID", item.name)
+		}
+		*item.destination = &value
+	}
+	for _, item := range []struct {
+		name        string
+		destination **time.Time
+	}{
+		{"createdFrom", &filters.CreatedFrom}, {"createdBefore", &filters.CreatedBefore},
+	} {
+		value := query.Get(item.name)
+		if value == "" {
+			continue
+		}
+		instant, err := time.Parse(time.RFC3339, value)
+		if err != nil {
+			return filters, fmt.Errorf("%s must be an RFC3339 timestamp", item.name)
+		}
+		*item.destination = &instant
+	}
+	if filters.CreatedFrom != nil && filters.CreatedBefore != nil && !filters.CreatedFrom.Before(*filters.CreatedBefore) {
+		return filters, errors.New("createdFrom must precede createdBefore")
+	}
+	return filters, nil
+}
+
 func (h *HTTPHandler) ListRuns(w http.ResponseWriter, r *http.Request) {
 	caller, ok := tenant.CallerFromContext(r.Context())
 	if !ok {
@@ -300,7 +364,12 @@ func (h *HTTPHandler) ListRuns(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resp, err := h.service.ListRuns(r.Context(), caller.OrganizationID, envParam, cursor, limit)
+	filters, err := parseRunFilters(r.URL.Query())
+	if err != nil {
+		errJSON(w, r, http.StatusBadRequest, "INVALID_RUN_FILTER", err.Error())
+		return
+	}
+	resp, err := h.service.ListRunsFiltered(r.Context(), caller.OrganizationID, envParam, cursor, limit, filters)
 	if err != nil {
 		if errors.Is(err, ErrEnvironmentNotFound) {
 			errJSON(w, r, http.StatusNotFound, "ENVIRONMENT_NOT_FOUND", "Environment not found")

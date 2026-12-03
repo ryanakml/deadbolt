@@ -22,6 +22,7 @@ This file is the persistent source of truth for any AI coding agent (Codex, Anti
 Integration tests in `tests/integration/` require a **real PostgreSQL** instance (unavailable Docker is **not** a pass).
 
 Before writing or running tests in a fresh clone:
+
 1. Inspect `docker-compose.yml`, `package.json`, `.github/workflows/`, and `tests/integration/` (e.g., `tenant_test.go`) to confirm the exact Postgres/NATS service names, ports, and `DATABASE_URL` / test env vars used by CI.
 2. Start backing services with Docker Compose and verify PostgreSQL is healthy before running `go test ./tests/integration/...`.
 3. **Never** run destructive DB resets against shared/staging hosts; only use isolated local Docker/test databases.
@@ -65,16 +66,19 @@ Plus the relevant PostgreSQL integration tests in `tests/integration/...`.
 ## 5. Autonomous vs. Human-Blocked Issues
 
 Do **not** stall or fabricate results on human-dependent issues. If an issue requires human action:
-1. Prepare any code/scripts/checklists that *can* be done offline.
+
+1. Prepare any code/scripts/checklists that _can_ be done offline.
 2. Post a concise comment on the GitHub issue listing the **exact inputs/actions** needed from Ryan.
 3. Add the label `blocked-on-human` to the issue.
 4. Immediately move on to the next unblocked issue.
 
 **Known Human-Gated Issues:**
+
 - **#89** (Re-provision staging host): Requires AWS/EC2/DNS/SSH/GHCR credentials & spending approval.
 - **#42** (SP-06 onboarding validation): Requires 3–5 real TypeScript engineers; AI may prepare docs/examples, not fake observations.
 - **#43** (Gate M5) & **#49** (Gate M6): Require real hosted staging (#89) and final human release approval.
 
 **100% Automatable Issues (Prioritize These First):**
+
 - **#41** (Retention, metered usage, deletion-ledger recovery — `deletion_ledger` table already exists in `migrations/00024_disaster_recovery_controls.sql`).
 - **M6 code & fault-test issues** (`#44`, `#45`, `#46`, `#47`, `#48` — check each issue's dependencies before starting).

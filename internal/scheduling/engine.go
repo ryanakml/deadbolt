@@ -137,6 +137,10 @@ func (e *Engine) evaluateOne(ctx context.Context, orgID, envID, scheduleID strin
 	err := e.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
 		// §17 order: environment admission, then schedule, then run.
 		if err := acquireAdmissionLock(ctx, tx, envID); err != nil {
+			if errors.Is(err, tenant.ErrProjectDeleting) {
+				outcome = OutcomeNotDue
+				return nil
+			}
 			return err
 		}
 		schedule, err := lockSchedule(ctx, tx, orgID, envID, scheduleID)

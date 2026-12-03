@@ -13,6 +13,7 @@ import {
   WebhookDelivery,
   OrganizationMember,
   APIKeySummary,
+  EnvironmentUsage,
   GeneratedKey,
 } from "./types.js";
 
@@ -214,14 +215,28 @@ export class DashboardApiClient {
     return res.json() as Promise<SwitchOrgResponse>;
   }
 
+  public async getEnvironmentUsage(
+    environmentId: string,
+  ): Promise<EnvironmentUsage> {
+    const res = await apiFetch(
+      `${this.baseUrl}/v1/environments/${encodeURIComponent(environmentId)}/usage`,
+    );
+    if (!res.ok) {
+      throw new Error(`Usage could not be loaded (HTTP ${res.status}).`);
+    }
+    return res.json() as Promise<EnvironmentUsage>;
+  }
+
   public async listRuns(
     environment: string,
     cursor?: string,
     limit = 25,
+    filters?: URLSearchParams,
   ): Promise<ListRunsResponse> {
     // environment MUST be the canonical environment UUID. Bare names that
     // exist in several projects are ambiguous and rejected server-side.
-    const params = new URLSearchParams({ environment });
+    const params = new URLSearchParams(filters);
+    params.set("environment", environment);
     if (cursor) params.set("cursor", cursor);
     if (limit) params.set("limit", String(limit));
 
@@ -876,6 +891,35 @@ export class DashboardApiClient {
     }
     const data = (await res.json()) as { projects?: ProjectSummary[] };
     return data.projects ?? [];
+  }
+
+  public async requestProjectDeletion(
+    projectId: string,
+    runDisposition: "WAIT" | "CANCEL",
+    idempotencyKey: string,
+  ): Promise<{ status: "PENDING" | "PURGED"; purgeDueAt: string }> {
+    const res = await apiFetch(
+      `${this.baseUrl}/v1/projects/${encodeURIComponent(projectId)}/deletion`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": readCsrfToken(),
+          "Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify({ runDisposition }),
+      },
+    );
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(
+        body.message ?? `Project deletion failed (HTTP ${res.status}).`,
+      );
+    }
+    return res.json() as Promise<{
+      status: "PENDING" | "PURGED";
+      purgeDueAt: string;
+    }>;
   }
 
   // listProjectEnvironments lists one project's environments through the

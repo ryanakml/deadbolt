@@ -16,8 +16,8 @@ import (
 	"github.com/Ryanakml/Deadbolt/internal/worker"
 )
 
-// TestCreateRunTokenBucketRefillAndAdmission429 verifies the 5 req/s refill and burst 10
-// token bucket per-environment admission limiter with deterministic tests covering burst=10,
+// TestCreateRunTokenBucketRefillAndAdmission429 verifies the 20 req/s refill and burst 40
+// token bucket per-environment admission limiter with deterministic tests covering burst=40,
 // 429 + Retry-After, refill rate, sustained throttling, and concurrency.
 func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 	tc, server, orgID, envID, adminKey := setupRunLifecycleTest(t)
@@ -62,32 +62,29 @@ func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 		return status
 	}
 
-	// 1. Initial burst capacity of 10: 10 rapid calls with unique idempotency keys must all succeed.
-	for i := 1; i <= 10; i++ {
+	// 1. Initial burst capacity of 40: 40 rapid calls with unique idempotency keys must all succeed.
+	for i := 1; i <= 40; i++ {
 		key := fmt.Sprintf("burst-req-%d", i)
 		if status := create(key); status != http.StatusAccepted {
 			t.Fatalf("burst request %d status=%d, want 202 Accepted", i, status)
 		}
 	}
 
-	// Pin the bucket to exactly 0 tokens (and reset the timestamp to now) so that any
-	// wall-clock time that elapsed during the sequential burst above does not partially
-	// refill the bucket before we test the 11th request.  On slow CI runners the 10
-	// sequential round-trips can take hundreds of milliseconds, which refills enough
-	// tokens (5 req/s × elapsed) to absorb the burst-exceeded check.
+	// Pin an empty bucket into the future so timing around HTTP and DB calls
+	// cannot refill it before the 429 assertion.
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens=0, create_rate_updated_at=clock_timestamp()
+			SET create_rate_v1_tokens=0, create_rate_v1_updated_at=clock_timestamp()+INTERVAL '1 minute'
 			WHERE environment_id=$1::uuid AND organization_id=$2::uuid`, envID, orgID)
 		return err
 	}); err != nil {
 		t.Fatalf("pin bucket after burst: %v", err)
 	}
 
-	// 2. The 11th request exceeds burst capacity and must receive 429 + Retry-After: 1
-	status, retryAfter, body := createWithResp("burst-exceeded-11")
+	// 2. The 41st request exceeds burst capacity and must receive 429 + Retry-After: 1
+	status, retryAfter, body := createWithResp("burst-exceeded-41")
 	if status != http.StatusTooManyRequests {
-		t.Fatalf("11th request status=%d, want 429 Too Many Requests", status)
+		t.Fatalf("41st request status=%d, want 429 Too Many Requests", status)
 	}
 	if retryAfter != "1" {
 		t.Fatalf("expected Retry-After header '1', got %q", retryAfter)
@@ -99,7 +96,7 @@ func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 	// 3. Drain bucket manually and verify rejection
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens=0, create_rate_updated_at=clock_timestamp()
+			SET create_rate_v1_tokens=0, create_rate_v1_updated_at=clock_timestamp()+INTERVAL '1 minute'
 			WHERE environment_id=$1::uuid AND organization_id=$2::uuid`, envID, orgID)
 		return err
 	}); err != nil {
@@ -109,44 +106,42 @@ func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 		t.Fatalf("empty bucket status=%d, want 429", status)
 	}
 
-	// 4. Refill: advance time by 1 second (refilling 5 tokens at 5 req/s).
-	// Exactly 5 requests should succeed, and the 6th should be rejected.
+	// 4. Refill: advance time by 1 second (refilling 20 tokens at 20 req/s).
+	// Exactly 20 requests should succeed, and the 21st should be rejected.
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens=0, create_rate_updated_at=clock_timestamp()-INTERVAL '1 second'
+			SET create_rate_v1_tokens=0, create_rate_v1_updated_at=clock_timestamp()-INTERVAL '1 second'
 			WHERE environment_id=$1::uuid AND organization_id=$2::uuid`, envID, orgID)
 		return err
 	}); err != nil {
 		t.Fatalf("prepare token refill: %v", err)
 	}
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 20; i++ {
 		key := fmt.Sprintf("refilled-req-%d", i)
 		if status := create(key); status != http.StatusAccepted {
 			t.Fatalf("refilled request %d status=%d, want 202", i, status)
 		}
 	}
 
-	// Pin the bucket to exactly 0 tokens (and reset the timestamp to now) so that any
-	// wall-clock time that elapsed during the 5 sequential requests above does not partially
-	// refill the bucket before we test the 6th request on slow CI runners.
+	// Verify a request against an empty bucket separately from real-time refill.
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens=0, create_rate_updated_at=clock_timestamp()
+			SET create_rate_v1_tokens=0, create_rate_v1_updated_at=clock_timestamp()+INTERVAL '1 minute'
 			WHERE environment_id=$1::uuid AND organization_id=$2::uuid`, envID, orgID)
 		return err
 	}); err != nil {
 		t.Fatalf("pin bucket after refill: %v", err)
 	}
 
-	if status := create("refilled-exceeded-6"); status != http.StatusTooManyRequests {
-		t.Fatalf("6th request after 1s refill status=%d, want 429", status)
+	if status := create("refilled-exceeded-21"); status != http.StatusTooManyRequests {
+		t.Fatalf("21st request after 1s refill status=%d, want 429", status)
 	}
 
-	// 5. Concurrency: Reset bucket to full (10 tokens). Fire 15 concurrent requests.
+	// 5. Concurrency: Reset bucket to full (40 tokens). Fire 60 concurrent requests.
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	results := make([]int, 15)
-	for i := 0; i < 15; i++ {
+	results := make([]int, 60)
+	for i := 0; i < 60; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -157,14 +152,16 @@ func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 
 	if err := tc.pool.WithTenantTx(context.Background(), orgID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE environment_admissions
-			SET create_rate_tokens=10, create_rate_updated_at=clock_timestamp()
+			SET create_rate_v1_tokens=40, create_rate_v1_updated_at=clock_timestamp()
 			WHERE environment_id=$1::uuid AND organization_id=$2::uuid`, envID, orgID)
 		return err
 	}); err != nil {
 		t.Fatalf("reset bucket for concurrency: %v", err)
 	}
+	started := time.Now()
 	close(start)
 	wg.Wait()
+	elapsed := time.Since(started)
 
 	acceptedCount := 0
 	rateLimitedCount := 0
@@ -175,15 +172,14 @@ func TestCreateRunTokenBucketRefillAndAdmission429(t *testing.T) {
 			rateLimitedCount++
 		}
 	}
-	// Under -race instrumentation and multi-threaded CI load, the burst of 15 requests
-	// may span 200-400ms, refilling 1-2 tokens at 5 tokens/sec per the token bucket formula.
-	if acceptedCount < 10 || acceptedCount > 12 || rateLimitedCount < 3 || (acceptedCount+rateLimitedCount != 15) {
-		t.Fatalf("concurrent results: accepted=%d (want 10-12), rateLimited=%d (total 15)", acceptedCount, rateLimitedCount)
+	// The bucket can refill while concurrent requests serialize on the
+	// admission row. Allow only the tokens elapsed wall time could add.
+	maxAccepted := 40 + int(elapsed.Seconds()*20) + 1
+	if acceptedCount < 40 || acceptedCount > maxAccepted || acceptedCount+rateLimitedCount != len(results) {
+		t.Fatalf("concurrent results: accepted=%d (want 40–%d), rateLimited=%d", acceptedCount, maxAccepted, rateLimitedCount)
 	}
 }
 
-// TestClaimFifoOrderingWithinEnvironment verifies that ready task steps within an environment
-// are claimed in strict FIFO order according to (eligible_at, id) per Blueprint §19.3.
 func TestClaimFifoOrderingWithinEnvironment(t *testing.T) {
 	tc, server, orgID, envID, adminKey := setupRunLifecycleTest(t)
 	defer tc.cleanup()
@@ -576,17 +572,17 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 	ctx := context.Background()
 	engine := execution.NewWorkerEngine(tc.pool)
 
-	// Drive the run to sequence 9,998: Claim consumes one non-terminal event
-	// (TASK_CLAIMED, 9,998 -> 9,999) so that Start hits the boundary where
-	// only the reserved terminal slot remains (9,999 -> 10,000).
+	// Drive the run to sequence 19,998: Claim consumes one non-terminal event
+	// (TASK_CLAIMED, 19,998 -> 19,999) so that Start hits the boundary where
+	// only the reserved terminal slot remains (19,999 -> 20,000).
 	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE runs SET last_event_sequence=9998 WHERE id=$1::uuid`, runID)
+		_, err := tx.Exec(ctx, `UPDATE runs SET last_event_sequence=19998 WHERE id=$1::uuid`, runID)
 		return err
 	}); err != nil {
 		t.Fatalf("drive run to boundary: %v", err)
 	}
 
-	// 1. Attempting to append a non-terminal event (TASK_STARTED) at 9,999 must fail with ErrHistoryLimitExceeded
+	// 1. Attempting to append a non-terminal event (TASK_STARTED) at 19,999 must fail with ErrHistoryLimitExceeded
 	workerSession, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "hist-worker")
 	advertiseDigest(t, tc, orgID, workerSession.SessionID, bundle)
 
@@ -616,11 +612,11 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 		AttemptID: assign.AttemptID, OwnershipEpoch: assign.OwnershipEpoch,
 	})
 	if err == nil {
-		t.Fatal("expected Start to fail with ErrHistoryLimitExceeded at sequence 9,999")
+		t.Fatal("expected Start to fail with ErrHistoryLimitExceeded at sequence 19,999")
 	}
 
 	// 2. Run must be atomically terminalized with status=FAILED, reason_code=HISTORY_LIMIT_EXCEEDED,
-	// and terminal event sequence 10,000.
+	// and terminal event sequence 20,000.
 	var status, reasonCode string
 	var lastSeq int64
 	_ = tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
@@ -630,8 +626,8 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 	if status != "FAILED" || reasonCode != "HISTORY_LIMIT_EXCEEDED" {
 		t.Fatalf("expected run terminalized with FAILED/HISTORY_LIMIT_EXCEEDED, got %s/%s", status, reasonCode)
 	}
-	if lastSeq != 10000 {
-		t.Fatalf("expected last_event_sequence=10000, got %d", lastSeq)
+	if lastSeq != 20000 {
+		t.Fatalf("expected last_event_sequence=20000, got %d", lastSeq)
 	}
 
 	// 3. Any further event (terminal or non-terminal) must be rejected
@@ -640,7 +636,7 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 		t.Fatalf("idempotent terminalize should return nil, got: %v", err)
 	}
 
-	// 4. Concurrent race at sequence 9,999: Create a new run at 9,999 and race 10 concurrent calls
+	// 4. Concurrent race at sequence 19,999: Create a new run at 19,999 and race 10 concurrent calls
 	body2 := bytes.NewReader([]byte(`{"environment":"staging","input":{}}`))
 	req2, _ := http.NewRequest(http.MethodPost, server.URL+"/v1/workflows/hist-flow/runs", body2)
 	req2.Header.Set("Authorization", "Bearer "+adminKey.PlaintextKey)
@@ -657,7 +653,7 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 	runID2 := createRes2["id"].(string)
 
 	_ = tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE runs SET last_event_sequence=9999 WHERE id=$1::uuid`, runID2)
+		_, err := tx.Exec(ctx, `UPDATE runs SET last_event_sequence=19999 WHERE id=$1::uuid`, runID2)
 		return err
 	})
 
@@ -680,8 +676,8 @@ func TestHistoryLimitBoundaryAndAtomicTerminalization(t *testing.T) {
 	if terminalEventsCount != 1 {
 		t.Fatalf("expected exactly 1 terminal event written under concurrent race, got %d", terminalEventsCount)
 	}
-	if finalSeq != 10000 {
-		t.Fatalf("expected final sequence exactly 10,000, got %d", finalSeq)
+	if finalSeq != 20000 {
+		t.Fatalf("expected final sequence exactly 20,000, got %d", finalSeq)
 	}
 }
 

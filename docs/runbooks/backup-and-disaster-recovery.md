@@ -6,8 +6,8 @@ Deadbolt maintains an independent database persistence layer on PostgreSQL 18. I
 
 ### Key Metrics
 
-- **RPO (Recovery Point Objective)**: < 5 minutes (via continuous WAL archiving).
-- **RTO (Recovery Time Objective)**: < 60 minutes for cold restoration on a replacement instance.
+- The V1 recovery point objective is at most 15 minutes of data loss after host or storage loss.
+- The V1 recovery time objective is at most four hours from the incident to verified restoration. Record the observed values in each drill. Continuous WAL archiving and a five-minute archive timeout support these targets.
 - **Rollback Invariant**: Application binary rollback **never** implies database rollback; schema migrations are additive and forward-compatible.
 
 ---
@@ -32,7 +32,7 @@ PostgreSQL 18 is configured to ship closed WAL segments directly to the external
 Nightly physical base backups are created using `scripts/take-base-backup.sh`, scheduled via cron (`deploy/cron/deadbolt-backup.cron` & `scripts/setup-backup-cron.sh`):
 
 - Destination: `s3://${DEADBOLT_STORAGE_S3_BUCKET}/postgres/basebackups/base_<TIMESTAMP>.tar.gz`
-- Bounded Retention: Strict 14-backup retention policy (`RETENTION_COUNT=14`). Backups older than the 14 most recent backups are automatically purged from S3 and local storage.
+- Base backups and WAL expire after 30 days. Apply the two prefix-scoped rules in `deploy/backup-lifecycle.json` to the dedicated backup bucket during provisioning. The nightly backup reports failure if it cannot verify the enabled rules. For a versioned backup bucket, verify provider policy expires all data-bearing versions within the same retention window.
 - Each backup script forces a WAL switch and verifies the exact completed segment appears in the configured archive destination.
 
 ### 2.3 Volume Independence
@@ -55,7 +55,7 @@ The cluster initialization workflow in `scripts/bootstrap-staging-cluster.sh` es
 3. Waits for PostgreSQL healthcheck (verifying schema/role initialization).
 4. Creates the initial physical base backup and triggers an immediate WAL switch via `scripts/bootstrap-initial-backup.sh`.
 5. Verifies backup and WAL readiness via `scripts/check-backup-readiness.sh`.
-6. Configures nightly base backup cron with 14-day retention via `scripts/setup-backup-cron.sh`.
+6. Configures nightly base backup cron with 30-day retention via `scripts/setup-backup-cron.sh`.
 7. Records the durable bootstrap marker `/opt/deadbolt/releases/bootstrap_complete` only upon 100% successful completion.
    Subsequent promotions require this marker and verify backup readiness before running candidate migrations.
 
@@ -367,3 +367,41 @@ The disaster recovery and reconciliation workflow was validated end-to-end via a
 - Staging currently operates on a single EC2 host without active cross-AZ failover.
 - In the event of catastrophic AWS AZ failure, RTO is dependent on provisioning a new instance in an alternate AZ and executing the PITR procedure outlined in Section 4.
 - Production architecture will utilize managed multi-AZ PostgreSQL (Aurora or RDS) and decoupled ECS/EKS task runner services.
+
+## Monthly recovery drill
+
+Run an isolated restore monthly and after changes to PostgreSQL, backup
+storage, or recovery controls. Use the recorded immutable PostgreSQL and
+control-plane images. Include an external effect committed later than the
+selected database recovery point. Verify the effect against the independent
+provider ledger before resolving the restored run's hold.
+
+Record the incident time, selected recovery point, and verified recovery time.
+Calculate the recovery-point gap from incident time minus recovery point.
+Calculate elapsed recovery time from incident declaration to verified read-only
+availability. Record the time to resume dispatch separately. Attach the image
+digests, validation output, and redacted request or run identifiers. Review any
+RPO or RTO miss with the release owner before approval.
+
+Run the local physical fixture and the external-ledger and recovery-state
+regressions with isolated Docker PostgreSQL. The latter also need a test MinIO
+bucket and PostgreSQL client tools matching the database.
+
+```sh
+go test -v ./tests/integration -run '^TestDatabasePointInTimeRecoveryDrill$' -count=1
+go test -v ./tests/integration -run '^Test(DisasterRecovery(ExternalEffectSurvivesRestore|PointRestoresAndEntersHold|GradualResumptionAndRPOGap|IntegrityAndDeletionLedgerHooks|ArtifactIntegrity(Valid|Missing|Corrupt))|ProjectDeletionPurgesAndReappliesAfterDatabaseRestore)$' -count=1
+```
+
+The physical fixture replays a WAL record preceding the target and confirms the
+restored database excludes the later acknowledgment. The provider ledger is
+reopened independently of PostgreSQL and queried over HTTP. The December 2
+PostgreSQL 18 Docker fixture measured a 132 ms recovery-point gap and 6.17
+seconds for the isolated restore script. The hosted
+drill records the complete path from incident through verified read-only
+recovery and gradual resumption.
+
+## Reapplying project deletions
+
+The live restore path stops both control-plane slots before replacing PostgreSQL. It runs the authoritative recovery command with the artifact store configuration, reapplies the independent deletion journal, and leaves execution in read-only mode.
+
+Use `--drill --disaster-recovery` to verify the ledger on an isolated database. The drill needs outbound access to list deletion tombstones. It leaves existing objects in the live artifact bucket intact. See [data lifecycle and project deletion](data-lifecycle.md) for the prefix, access, and evidence requirements.
