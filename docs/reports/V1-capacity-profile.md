@@ -58,6 +58,40 @@ and leave the 100-attempt miss open. The full fairness, event reserve,
 broker outage, log pressure, and telemetry outage sequence passed twice
 against a fresh PostgreSQL cluster.
 
+## December 3 claim-path tuning
+
+The pre-tuning [CI reference run](https://github.com/ryanakml/deadbolt/actions/runs/47017498013/job/143950569213)
+held 100 live leases and measured an 11.66 s ready-to-claim p95. Local
+sampling found the largest group of observed PostgreSQL locks on environment
+admission. Claim also repeated a lease count for a pool even though the
+environment cap already covers those leases. Compatibility reconciliation
+rewrote deployment rows on worker polls with a stable inventory.
+
+The tuned path skips unchanged deployment writes, counts live leases once
+per environment, and reuses the parsed immutable deployment manifest.
+Admission limits, tenant scoping, lock order, and artifact revalidation
+continue to apply. The deployment lifecycle regression checks that an
+unchanged active deployment retains its PostgreSQL row version and still
+emits a compatibility-loss warning when its last compatible worker leaves.
+
+Three baseline runs and three tuned runs used the same fixture driver and
+warm PostgreSQL 16.16 database, with one production control-plane process
+at a time. Both variants had 4 vCPU and 8 GiB container limits, PostgreSQL
+had 2 vCPU and 1.5 GiB, and NATS was connected. The local Docker VM had
+3.89 GiB total memory.
+
+| Ready-to-claim p95, 100 attempts per run |   Run 1 |   Run 2 |   Run 3 |
+| ---------------------------------------- | ------: | ------: | ------: |
+| Before tuning                            | 2.005 s | 1.900 s | 2.458 s |
+| After tuning                             | 1.984 s | 1.865 s | 1.726 s |
+
+All three tuned local runs held 50 live leases per environment and met
+the other p95 targets. Acceptance ranged from 120 to 174 ms, Inspector
+visibility from 71 to 692 ms, overdue timers from 102 to 277 ms, and
+expired lease replacement from 470 to 836 ms excluding retry backoff.
+The local claim samples are close to the target. Use the tuned CI job and
+release candidate evidence to verify the target on the reference profile.
+
 ## Storage and signals
 
 The warm local fixture database grew by 999,424 bytes during the saturation

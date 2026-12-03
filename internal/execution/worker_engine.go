@@ -1352,32 +1352,9 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				return err
 			}
 		}
-		// The MVP worker/task boundary is two concurrent assignments per
-		// session. The worker may advertise fewer free slots, but cannot raise
-		// the server-side cap by sending an arbitrary value.
-		claimLimit := req.AvailableSlots
-		if claimLimit > worker.DefaultSlots {
-			claimLimit = worker.DefaultSlots
-		}
-		if remaining := maxConcurrency - activeLeases; remaining < claimLimit {
-			claimLimit = remaining
-		}
-		var poolActiveLeases int
-		if environmentID != "" {
-			if err := tx.QueryRow(ctx, `SELECT count(*)
-				FROM task_leases l
-				JOIN run_steps rs ON rs.id=l.step_id AND rs.organization_id=l.organization_id
-				JOIN worker_sessions leased_ws ON leased_ws.id=l.session_id
-				JOIN workers leased_w ON leased_w.id=leased_ws.worker_id
-				WHERE rs.environment_id=$1::uuid AND rs.organization_id=$2::uuid
-				  AND leased_w.pool_name=$3 AND clock_timestamp() < l.expires_at`,
-				environmentID, session.OrganizationID, effectivePool).Scan(&poolActiveLeases); err != nil {
-				return err
-			}
-			if remaining := maxConcurrency - poolActiveLeases; remaining < claimLimit {
-				claimLimit = remaining
-			}
-		}
+		// A worker can claim at most two assignments per poll. All pools
+		// share the environment cap, which already counts each pool's leases.
+		claimLimit := min(req.AvailableSlots, worker.DefaultSlots, maxConcurrency-activeLeases)
 		if claimLimit <= 0 {
 			// Keep accepted work queued with an explicit durable reason. The
 			// candidate query above includes this state, so capacity becoming
@@ -1413,16 +1390,9 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 			if match.environmentID != session.EnvironmentID {
 				continue
 			}
-			var manifest deploymentManifest
-			if err := json.Unmarshal(match.manifest, &manifest); err != nil {
-				return fmt.Errorf("decode deployment manifest: %w", err)
-			}
-			entrypoint, timeoutMs := manifest.taskPolicy(match.workflowName, match.nodeID)
-			policy := manifest.taskRetryPolicy(match.workflowName, match.nodeID)
-			// Prefer normalized timeout for window/deadline guards.
-			if policy.TimeoutMs > 0 {
-				timeoutMs = policy.TimeoutMs
-			}
+			// The deployment is immutable and was parsed before admission.
+			manifest := pc.manifest
+			entrypoint, timeoutMs, policy := pc.entrypoint, pc.timeoutMs, pc.policy
 			// First-claim idempotency expiry: set once, never extend (Blueprint §14.1).
 			// Legacy steps that already have attempts but no persisted deadline
 			// resolve the ORIGINAL first-claim deadline instead of minting

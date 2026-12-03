@@ -251,6 +251,25 @@ func TestDeploymentAvailabilityLossWarningAndOutbox(t *testing.T) {
 		t.Fatalf("expected compatibility_warning_at to be nil after activation, got %v", warningAt)
 	}
 
+	// A compatible worker poll must leave the active row version intact.
+	readVersion := func() string {
+		t.Helper()
+		var version string
+		if err := tc.pool.WithTenantReadOnlyRepeatableReadTx(ctx, org.ID, func(ctx context.Context, tx storage.Tx) error {
+			return tx.QueryRow(ctx, `SELECT xmin::text FROM deployments WHERE id=$1`, d.ID).Scan(&version)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return version
+	}
+	before := readVersion()
+	if err := svc.ReconcileAvailability(ctx, org.ID, env.ID); err != nil {
+		t.Fatal(err)
+	}
+	if after := readVersion(); after != before {
+		t.Fatalf("unchanged deployment was rewritten: xmin %s became %s", before, after)
+	}
+
 	// 4. Revoke worker session -> call ReconcileAvailability
 	err = tc.pool.WithTenantTx(ctx, org.ID, func(ctx context.Context, tx storage.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE worker_sessions SET revoked_at=clock_timestamp() WHERE id=$1`, sessionID)
