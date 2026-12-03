@@ -259,6 +259,7 @@ func BuildMuxWithComponents(cfg auth.Config, pool *pgxpool.Pool, healthChecker *
 				fs := http.FileServer(http.Dir(dir))
 				mux.Handle("GET /dashboard/", http.StripPrefix("/dashboard/", fs))
 				mux.Handle("GET /dashboard", http.RedirectHandler("/dashboard/", http.StatusMovedPermanently))
+				mux.Handle("GET /{$}", http.RedirectHandler("/dashboard/", http.StatusFound))
 				break
 			}
 		}
