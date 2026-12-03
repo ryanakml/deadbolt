@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # scripts/take-base-backup.sh
 # Performs scheduled physical base backup and bounded retention pruning (Blueprint §26, Issue #5).
-# Retains the 14 latest daily base backups and ensures continuous WAL archiving recoverability.
+# Retains the 30 latest daily base backups and ensures continuous WAL archiving recoverability (Blueprint §27.3).
 
 set -euo pipefail
 
 DRY_RUN="${DRY_RUN:-false}"
 S3_BUCKET="${DEADBOLT_STORAGE_S3_BUCKET:-}"
 CONTAINER_NAME="${DEADBOLT_POSTGRES_CONTAINER:-deadbolt-staging-postgres}"
-MAX_RETAINED_BASE_BACKUPS="${MAX_RETAINED_BASE_BACKUPS:-14}"
+MAX_RETAINED_BASE_BACKUPS="${MAX_RETAINED_BASE_BACKUPS:-30}"
 
 log() {
   echo "[$(date -u +"%Y-%m-%dT%H:%M:%SZ")] [BASE_BACKUP] $*"

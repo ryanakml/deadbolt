@@ -109,7 +109,7 @@ services:
       DEADBOLT_IMAGE_DIGEST: ${DEADBOLT_IMAGE_BLUE:-${DEADBOLT_IMAGE}}
       DATABASE_URL: ${DATABASE_URL:?Required restricted runtime database connection string}
       SYSTEM_DATABASE_URL: ${SYSTEM_DATABASE_URL:?Required system database connection string}
-      NATS_URL: nats://nats:4222
+      NATS_URL: nats:4222
       DEADBOLT_OIDC_ISSUER: ${DEADBOLT_OIDC_ISSUER:?Required OIDC issuer}
       DEADBOLT_OIDC_CLIENT_ID: ${DEADBOLT_OIDC_CLIENT_ID:?Required OIDC client id}
       DEADBOLT_OIDC_CLIENT_SECRET: ${DEADBOLT_OIDC_CLIENT_SECRET:?Required OIDC client secret}
@@ -153,7 +153,7 @@ services:
       DEADBOLT_IMAGE_DIGEST: ${DEADBOLT_IMAGE_GREEN:-${DEADBOLT_IMAGE}}
       DATABASE_URL: ${DATABASE_URL:?Required restricted runtime database connection string}
       SYSTEM_DATABASE_URL: ${SYSTEM_DATABASE_URL:?Required system database connection string}
-      NATS_URL: nats://nats:4222
+      NATS_URL: nats:4222
       DEADBOLT_OIDC_ISSUER: ${DEADBOLT_OIDC_ISSUER:?Required OIDC issuer}
       DEADBOLT_OIDC_CLIENT_ID: ${DEADBOLT_OIDC_CLIENT_ID:?Required OIDC client id}
       DEADBOLT_OIDC_CLIENT_SECRET: ${DEADBOLT_OIDC_CLIENT_SECRET:?Required OIDC client secret}
