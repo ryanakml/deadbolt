@@ -400,6 +400,15 @@ jobs:
         run: pnpm --filter @runtime/runner run build
       - name: Run Go integration tests shard
         run: ./scripts/run-integration-shard.sh ${{ matrix.shard }} 4
+      - name: Verify the authenticated dashboard in real Chrome
+        if: matrix.shard == 1
+        env:
+          DEADBOLT_TEST_V1_BROWSER: "1"
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          pnpm --filter @runtime/dashboard build
+          go test -v ./tests/integration -run '^TestRealChromeBrowserSmoke$' -count=1
 
   sp03-native-addon:
     name: SP-03 native addon (${{ matrix.arch }})

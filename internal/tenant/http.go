@@ -248,7 +248,11 @@ func (h *HTTPHandler) RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 					writeJSONError(w, r, http.StatusUnauthorized, "API_KEY_EXPIRED", err.Error())
 					return
 				}
-				writeJSONError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "Invalid or unrecognized API key")
+				if errors.Is(err, ErrUnauthorized) {
+					writeJSONError(w, r, http.StatusUnauthorized, "UNAUTHENTICATED", "Invalid or unrecognized API key")
+					return
+				}
+				writeJSONError(w, r, http.StatusServiceUnavailable, "AUTHENTICATION_UNAVAILABLE", "API key verification is unavailable")
 				return
 			}
 

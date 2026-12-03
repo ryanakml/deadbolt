@@ -40,10 +40,15 @@ class CDPClient {
     this.ws = new WebSocket(wsUrl);
     this.id = 1;
     this.pending = new Map();
-    this.events = [];
     this.ready = new Promise((resolve, reject) => {
       this.ws.onopen = resolve;
       this.ws.onerror = reject;
+      this.ws.onclose = () => {
+        const failure = new Error("Chrome closed the DevTools connection");
+        reject(failure);
+        for (const pending of this.pending.values()) pending.reject(failure);
+        this.pending.clear();
+      };
     });
 
     this.ws.onmessage = (msg) => {
@@ -64,7 +69,20 @@ class CDPClient {
     await this.ready;
     const msgId = this.id++;
     return new Promise((resolve, reject) => {
-      this.pending.set(msgId, { resolve, reject });
+      const timeout = setTimeout(() => {
+        this.pending.delete(msgId);
+        reject(new Error(`Chrome did not answer ${method}`));
+      }, 10000);
+      this.pending.set(msgId, {
+        resolve: (value) => {
+          clearTimeout(timeout);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        },
+      });
       this.ws.send(JSON.stringify({ id: msgId, method, params }));
     });
   }
@@ -74,6 +92,90 @@ class CDPClient {
       this.ws.close();
     } catch (_) {}
   }
+}
+
+async function verifyDashboard(cdp) {
+  const evaluate = async (expression) =>
+    (
+      await cdp.send("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+      })
+    ).result.value;
+  const wait = async (expression) => {
+    for (let i = 0; i < 60; i++) {
+      if (await evaluate(expression)) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`Dashboard did not satisfy: ${expression}`);
+  };
+
+  await wait(
+    "document.querySelector('#runs-table-body')?.innerText.includes('BROWSER_FIXTURE_FAILURE')",
+  );
+  await cdp.send("Accessibility.enable");
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+  for (const name of [
+    "Failure explorer filters",
+    "Reason code",
+    "Apply filters",
+  ]) {
+    if (!nodes.some((node) => !node.ignored && node.name?.value === name)) {
+      throw new Error(`Expected accessible control: ${name}`);
+    }
+  }
+
+  await evaluate("document.querySelector('[name=reasonCode]').focus()");
+  await cdp.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+  });
+  await cdp.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Tab",
+    code: "Tab",
+    windowsVirtualKeyCode: 9,
+  });
+  await wait("document.activeElement?.name === 'deploymentId'");
+
+  await evaluate(`(() => {
+    document.querySelector('[name=reasonCode]').value = 'NONMATCHING_CODE';
+    document.querySelector('#run-filters').requestSubmit();
+  })()`);
+  await wait(
+    "document.querySelector('#runs-table-body').innerText.includes('No workflow runs')",
+  );
+  await evaluate("document.querySelector('#run-filters').reset()");
+  await wait(
+    "document.querySelector('#runs-table-body').innerText.includes('BROWSER_FIXTURE_FAILURE')",
+  );
+
+  for (const width of [1440, 768, 390]) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    for (const theme of ["light", "dark"]) {
+      await evaluate(`(() => {
+        if (!document.documentElement.classList.contains('${theme}')) {
+          document.querySelector('#theme-toggle').click();
+        }
+      })()`);
+      await wait(`document.documentElement.classList.contains('${theme}')`);
+      if (
+        !(await evaluate("document.documentElement.scrollWidth <= innerWidth"))
+      ) {
+        throw new Error(`Dashboard overflows at ${width}px in ${theme} theme`);
+      }
+    }
+  }
+  console.log(
+    "[BROWSER_SMOKE] Viewer dashboard filters, accessibility tree, keyboard order, and responsive themes passed.",
+  );
 }
 
 async function runBrowserSmoke(targetBaseUrl) {
@@ -89,7 +191,7 @@ async function runBrowserSmoke(targetBaseUrl) {
     `[BROWSER_SMOKE] Launching real Chrome browser from: ${chromePath}`,
   );
   const profileDir = mkdtempSync(join(tmpdir(), "deadbolt-chrome-smoke-"));
-  const port = 9222 + Math.floor(Math.random() * 500);
+  const debuggerPortFile = join(profileDir, "DevToolsActivePort");
 
   const chromeProc = spawn(
     chromePath,
@@ -99,10 +201,7 @@ async function runBrowserSmoke(targetBaseUrl) {
       "--disable-setuid-sandbox",
       "--disable-dev-shm-usage",
       "--disable-gpu",
-      "--disable-software-rasterizer",
-      "--no-zygote",
-      "--single-process",
-      `--remote-debugging-port=${port}`,
+      "--remote-debugging-port=0",
       "--remote-debugging-address=127.0.0.1",
       `--user-data-dir=${profileDir}`,
       "--no-first-run",
@@ -111,11 +210,18 @@ async function runBrowserSmoke(targetBaseUrl) {
       "about:blank",
     ],
     {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
 
   let chromeStderr = "";
+  let chromeStartupError;
+  chromeProc.on("error", (error) => {
+    chromeStartupError = error.message;
+  });
+  chromeProc.on("exit", (code, signal) => {
+    chromeStartupError = `Chrome exited (code ${code}, signal ${signal})`;
+  });
   chromeProc.stderr?.on("data", (chunk) => {
     chromeStderr += chunk.toString();
   });
@@ -135,23 +241,31 @@ async function runBrowserSmoke(targetBaseUrl) {
     process.exit(1);
   });
 
-  // Wait for Chrome remote debugging to be ready
-  let versionData = null;
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 200));
-    try {
-      const resp = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (resp.ok) {
-        versionData = await resp.json();
-        break;
+  let debuggerURL;
+  let versionData;
+  for (let i = 0; i < 90 && !chromeStartupError; i++) {
+    if (existsSync(debuggerPortFile)) {
+      const [port] = readFileSync(debuggerPortFile, "utf8").split("\n");
+      if (/^\d+$/.test(port)) {
+        debuggerURL = `http://127.0.0.1:${port}`;
+        try {
+          const response = await fetch(`${debuggerURL}/json/version`, {
+            signal: AbortSignal.timeout(1000),
+          });
+          if (response.ok) {
+            versionData = await response.json();
+            break;
+          }
+        } catch {}
       }
-    } catch (_) {}
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
   }
 
   if (!versionData || !versionData.webSocketDebuggerUrl) {
     cleanup();
     console.log(
-      `[BROWSER_SMOKE] Chrome remote debugging unavailable in this environment (details: ${chromeStderr.trim() || "no response on DevTools port"}); skipping real browser smoke.`,
+      `[BROWSER_SMOKE] Chrome remote debugging unavailable in this environment (details: ${[chromeStartupError, chromeStderr.trim()].filter(Boolean).join(": ") || "no response on DevTools port"}); skipping real browser smoke.`,
     );
     process.exit(0);
   }
@@ -161,10 +275,9 @@ async function runBrowserSmoke(targetBaseUrl) {
   );
 
   // Create a new target/page
-  const newPageResp = await fetch(
-    `http://127.0.0.1:${port}/json/new?about:blank`,
-    { method: "PUT" },
-  );
+  const newPageResp = await fetch(`${debuggerURL}/json/new?about:blank`, {
+    method: "PUT",
+  });
   const pageTarget = await newPageResp.json();
   const cdp = new CDPClient(pageTarget.webSocketDebuggerUrl);
 
@@ -300,6 +413,10 @@ async function runBrowserSmoke(targetBaseUrl) {
       `[BROWSER_SMOKE] Mutation executed successfully (Status 200 OK):`,
       mutationResult.result.value.data,
     );
+
+    if (process.argv.includes("--dashboard")) {
+      await verifyDashboard(cdp);
+    }
 
     // Step 6: Execute authenticated logout fetch() inside the browser
     console.log(
