@@ -29,12 +29,18 @@ loopback control-plane ports, leaves PostgreSQL and NATS on the private
 network, and mounts no Docker socket into the application services. CI runs
 the vulnerability and secret scans.
 
-Hosted startup now requires a valid explicit `DEADBOLT_WEBHOOK_ENCRYPTION_KEY`.
-Provision the same key for both deployment slots through the protected host
-configuration. Preserve the current key across routine binary rollback.
-Before rotating an encryption key, inventory existing webhook endpoints and
-plan their signing-secret rotation with their owners. Endpoints encrypted
-under an earlier key require reconciliation before delivery resumes.
+Hosted startup requires an explicit `DEADBOLT_WEBHOOK_ENCRYPTION_KEY`.
+Promotion checks every running slot's key configuration and verifies the
+current and previous ciphertext of every stored endpoint. The
+[offline rewrap procedure](../runbooks/deployment-and-staging.md#webhook-wrapping-key-migration)
+preserves signing secrets, revisions, and queued deliveries. The integration
+test seeds an endpoint under the former implicit key, proves the candidate
+key fails verification before rewrap, and verifies a previously queued
+delivery at an HTTP receiver after rewrap.
+
+```sh
+go test -v ./tests/integration -run '^TestWebhookEncryptionKeyUpgradePreservesDelivery$' -count=1
+```
 
 | Remaining evidence                                                                                     | Owner and release condition                                                                                                                                                             |
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

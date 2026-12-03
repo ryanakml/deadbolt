@@ -731,6 +731,46 @@ func TestStagingWebhookKeyFormatPreflight(t *testing.T) {
 	}
 }
 
+func TestRunningStagingSlotsRequireCompatibleWebhookKey(t *testing.T) {
+	const fixture = `
+source ../../scripts/lib/staging-webhook-key.sh
+docker() {
+  case "$1" in
+    ps)
+      if [[ "$FIXTURE_MODE" == unavailable ]]; then return 1; fi
+      printf '%s\n' unrelated-container
+      if [[ "$FIXTURE_MODE" != stopped ]]; then
+        printf '%s\n' deadbolt-staging-control-plane-blue deadbolt-staging-control-plane-green
+      fi
+      ;;
+    inspect)
+      if [[ "$4" == deadbolt-staging-control-plane-blue ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$4" != deadbolt-staging-control-plane-green ]]; then
+        return 1
+      elif [[ "$FIXTURE_MODE" == mismatch ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s\n.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      elif [[ "$FIXTURE_MODE" == compatible ]]; then
+        printf 'DEADBOLT_WEBHOOK_ENCRYPTION_KEY=%s.\n' "$DEADBOLT_WEBHOOK_ENCRYPTION_KEY"
+      fi
+      ;;
+  esac
+}
+check_running_staging_webhook_keys
+`
+	for _, mode := range []string{"compatible", "stopped", "implicit", "mismatch", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command("/bin/bash", "-c", fixture)
+			cmd.Env = []string{"FIXTURE_MODE=" + mode, "DEADBOLT_WEBHOOK_ENCRYPTION_KEY=" + strings.Repeat("a", 32)}
+			output, err := cmd.CombinedOutput()
+			wantPass := mode == "compatible" || mode == "stopped"
+			if (err == nil) != wantPass || len(output) != 0 {
+				t.Fatalf("unexpected running-slot check result: %v, output length=%d", err, len(output))
+			}
+		})
+	}
+}
+
 // TestContainerLocalAuthBoundary verifies that ContainerLocal configuration
 // allows 0.0.0.0 binding in local workstation mode, but is strictly rejected in hosted mode.
 func TestContainerLocalAuthBoundary(t *testing.T) {

@@ -138,6 +138,11 @@ if [[ ! "$PREV_IMAGE" =~ ^.+@sha256:[a-f0-9]{64}$ ]]; then
   exit 1
 fi
 
+if ! check_running_staging_webhook_keys; then
+  err "Cannot prove every running staging control plane uses the configured webhook key. Follow the offline webhook key rewrap procedure."
+  exit 1
+fi
+
 # Compose interpolates both slots even when only the restore slot is started.
 DEADBOLT_IMAGE="$PREV_IMAGE"
 export DEADBOLT_IMAGE

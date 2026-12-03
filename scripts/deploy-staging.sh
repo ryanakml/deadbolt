@@ -145,6 +145,11 @@ if ! validate_staging_webhook_key; then
   exit 1
 fi
 
+if ! check_running_staging_webhook_keys; then
+  err "Cannot prove every running staging control plane uses the configured webhook key. Follow the offline webhook key rewrap procedure."
+  exit 1
+fi
+
 # Validate database connection URL against expected username and password
 # Handles URL-encoding (e.g. %40, %21, %23) cleanly
 validate_db_url() {
@@ -310,6 +315,18 @@ docker run --rm \
   -e MIGRATOR_DATABASE_URL="$MIGRATOR_DATABASE_URL" \
   -e DEADBOLT_MIGRATIONS_DIR="/migrations" \
   "$CANDIDATE_DIGEST" --migrate
+
+# Use the candidate itself to verify every persisted webhook ciphertext before it can dispatch.
+log "Verifying persisted webhook encryption before candidate launch..."
+export MIGRATOR_DATABASE_URL DEADBOLT_WEBHOOK_ENCRYPTION_KEY
+if ! docker run --rm \
+  --network deadbolt_staging_net \
+  -e MIGRATOR_DATABASE_URL \
+  -e DEADBOLT_WEBHOOK_ENCRYPTION_KEY \
+  "$CANDIDATE_DIGEST" --verify-webhook-encryption-key; then
+  err "Webhook encryption compatibility check failed. See docs/runbooks/deployment-and-staging.md."
+  exit 1
+fi
 
 # 6. Blue-Green Slot Selection. A missing state file is a first deployment, not proof blue is live.
 mkdir -p "$RELEASE_DIR"
