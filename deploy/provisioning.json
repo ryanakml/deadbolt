@@ -84,8 +84,8 @@
     },
     {
       "name": "DEADBOLT_WEBHOOK_ENCRYPTION_KEY",
-      "status": "unresolved",
-      "purpose": "Explicit hosted 32-byte webhook signing-secret encryption key, delivered privately from the approved secret store"
+      "status": "resolved",
+      "purpose": "Explicit hosted 32-byte (64-hex) webhook signing-secret encryption key stored in host-only /etc/deadbolt/staging.env (640)"
     },
     {
       "name": "DEADBOLT_SECRET_MANAGER",
