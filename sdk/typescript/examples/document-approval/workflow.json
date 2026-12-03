@@ -1,0 +1,195 @@
+{
+  "manifestVersion": 1,
+  "name": "document-approval",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string"
+      },
+      "finding": {
+        "type": "string"
+      }
+    },
+    "required": ["title", "finding"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "branch": {
+        "type": "string"
+      },
+      "value": {
+        "type": "object",
+        "properties": {
+          "published": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["published", "message"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["branch", "value"],
+    "additionalProperties": false
+  },
+  "nodes": [
+    {
+      "id": "draft",
+      "type": "task",
+      "task": "draft",
+      "after": [],
+      "input": {
+        "title": {
+          "$ref": "run.input",
+          "pointer": "/title"
+        },
+        "finding": {
+          "$ref": "run.input",
+          "pointer": "/finding"
+        }
+      }
+    },
+    {
+      "id": "review",
+      "type": "approval",
+      "after": ["draft"],
+      "approval": {
+        "payload": {
+          "question": "Publish the synthetic research brief?",
+          "brief": {
+            "$ref": "step.output",
+            "stepId": "draft",
+            "pointer": "/brief"
+          }
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string"
+            }
+          },
+          "required": ["decision"],
+          "additionalProperties": true
+        }
+      }
+    },
+    {
+      "id": "route",
+      "type": "choice",
+      "after": ["review"],
+      "choice": {
+        "branches": [
+          {
+            "name": "publish",
+            "condition": {
+              "op": "eq",
+              "args": [
+                {
+                  "$ref": "step.output",
+                  "stepId": "review",
+                  "pointer": "/decision"
+                },
+                {
+                  "literal": "approved"
+                }
+              ]
+            }
+          },
+          {
+            "name": "hold"
+          }
+        ],
+        "default": "hold"
+      }
+    },
+    {
+      "id": "publish",
+      "type": "task",
+      "task": "publish",
+      "after": ["route"],
+      "input": {
+        "brief": {
+          "$ref": "step.output",
+          "stepId": "draft",
+          "pointer": "/brief"
+        }
+      }
+    },
+    {
+      "id": "hold",
+      "type": "task",
+      "task": "hold",
+      "after": ["route"],
+      "input": {}
+    },
+    {
+      "id": "outcome",
+      "type": "merge",
+      "after": ["publish", "hold"],
+      "merge": {
+        "choice": "route",
+        "branches": [
+          {
+            "branch": "publish",
+            "terminal": "publish",
+            "value": {
+              "$ref": "step.output",
+              "stepId": "publish",
+              "pointer": ""
+            }
+          },
+          {
+            "branch": "hold",
+            "terminal": "hold",
+            "value": {
+              "$ref": "step.output",
+              "stepId": "hold",
+              "pointer": ""
+            }
+          }
+        ],
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "value": {
+              "type": "object",
+              "properties": {
+                "published": {
+                  "type": "boolean"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": ["published", "message"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["branch", "value"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "output": {
+    "branch": {
+      "$ref": "step.output",
+      "stepId": "outcome",
+      "pointer": "/branch"
+    },
+    "value": {
+      "$ref": "step.output",
+      "stepId": "outcome",
+      "pointer": "/value"
+    }
+  }
+}

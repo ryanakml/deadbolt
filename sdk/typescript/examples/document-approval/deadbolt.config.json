@@ -1,0 +1,6 @@
+{
+  "project": "document-approval",
+  "workflow": "document-approval",
+  "bundleDir": "./bundles",
+  "secrets": []
+}

@@ -16,6 +16,11 @@ Every step adheres to **Blueprint §4, §6, §12, §14, §20, §22, §24** and *
 
 ---
 
+For a local workflow with a human decision, follow the
+[document approval example](../sdk/typescript/examples/document-approval/README.md).
+It builds with the standard CLI scaffold layout and shows how to inspect a
+waiting review, reject a brief, and confirm that the publish step was skipped.
+
 ## Prerequisites
 
 - **Go 1.24+**
