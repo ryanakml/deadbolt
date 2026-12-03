@@ -1395,11 +1395,17 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 			pending = pending[:claimLimit]
 		}
 
+		// Candidate selection excludes existing holds. A hold opened by
+		// this transaction also fences siblings already in the batch.
+		heldRuns := make(map[string]struct{})
 		for _, pc := range pending {
 			match := pc.match
 			// Defense in depth: never transition work outside the worker's
 			// own environment, even if a snapshot row somehow disagrees.
 			if match.environmentID != session.EnvironmentID {
+				continue
+			}
+			if _, held := heldRuns[match.runID]; held {
 				continue
 			}
 			if !fresh {
@@ -1445,6 +1451,7 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				if err := routeStepToReconciliationTx(ctx, tx, session.OrganizationID, environmentID, match.runID, match.stepID, match.nodeID, nil, holdReason, evidence); err != nil {
 					return err
 				}
+				heldRuns[match.runID] = struct{}{}
 				reconciledRuns = append(reconciledRuns, match.runID)
 				continue
 			}
@@ -1459,6 +1466,7 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				if err := routeStepToReconciliationTx(ctx, tx, session.OrganizationID, environmentID, match.runID, match.stepID, match.nodeID, nil, "IDEMPOTENCY_WINDOW_INSUFFICIENT", evidence); err != nil {
 					return err
 				}
+				heldRuns[match.runID] = struct{}{}
 				reconciledRuns = append(reconciledRuns, match.runID)
 				continue
 			}

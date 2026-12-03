@@ -416,6 +416,84 @@ func TestIdempotencyWindowInsufficientHolds(t *testing.T) {
 	_ = validAfterClaim
 }
 
+func TestTwoSlotClaimFencesSiblingAfterOpeningReconciliationHold(t *testing.T) {
+	tc, server, orgID, envID, _ := setupWorkerIntegrationTest(t)
+	defer tc.cleanup()
+	defer server.Close()
+
+	const digest = "bundle-two-slot-claim-hold"
+	const manifest = `{
+		"targetOS":"linux","targetArchitecture":"amd64",
+		"tasks":[{"name":"task-a","entrypoint":"tasks/a.js","recovery":"idempotent",
+			"timeoutMs":5000,"idempotencyWindowMs":30000}],
+		"workflows":[{"name":"workflow-a","nodes":[
+			{"id":"node-a","type":"task","task":"task-a"},
+			{"id":"sibling","type":"task","task":"task-a"}]}]
+	}`
+	ctx := context.Background()
+	deploymentID := seedRetryDeployment(t, tc, orgID, envID, digest, manifest)
+	runID, firstID := seedExecutionRun(t, tc, orgID, envID, deploymentID, "node-a")
+	session, _ := enrollExecutionWorker(t, tc, server, orgID, envID, "two-slot-claim-hold")
+	advertiseDigest(t, tc, orgID, session.SessionID, digest)
+
+	var siblingID string
+	if err := tc.pool.WithTenantTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE run_steps SET
+			eligible_at=clock_timestamp()-INTERVAL '1 minute',
+			idempotency_valid_until=clock_timestamp()-INTERVAL '1 second'
+			WHERE id=$1::uuid`, firstID); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO run_steps
+			(organization_id,environment_id,run_id,node_id,state,eligible_at)
+			VALUES ($1,$2,$3,'sibling','READY',clock_timestamp()) RETURNING id::text`,
+			orgID, envID, runID).Scan(&siblingID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := execution.NewWorkerEngine(tc.pool)
+	result, err := engine.Claim(ctx, &worker.WorkerSessionContext{
+		WorkerID: session.WorkerID, SessionID: session.SessionID,
+		OrganizationID: orgID, EnvironmentID: envID, PoolName: "default",
+	}, &worker.PollRequestDTO{
+		ProtocolVersion: worker.ProtocolVersion, RequestID: "two-slot-claim-hold",
+		WorkerID: session.WorkerID, SessionID: session.SessionID,
+		AvailableSlots: 2, DeploymentDigests: []string{digest}, Pool: "default",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Assignments) != 0 {
+		t.Errorf("hold-opening claim returned %d assignments, want zero", len(result.Assignments))
+	}
+
+	if err := tc.pool.WithTenantReadOnlyRepeatableReadTx(ctx, orgID, func(ctx context.Context, tx storage.Tx) error {
+		var status, caseReason, siblingState string
+		var attempts, leases, nextAttempt int
+		if err := tx.QueryRow(ctx, `SELECT r.status, rc.reason, sibling.state, sibling.next_attempt_number,
+			(SELECT count(*) FROM task_attempts WHERE step_id=sibling.id),
+			(SELECT count(*) FROM task_leases WHERE step_id=sibling.id)
+			FROM runs r
+			JOIN run_steps sibling ON sibling.run_id=r.id AND sibling.id=$2::uuid
+			JOIN reconciliation_cases rc ON rc.step_id=$3::uuid AND rc.status='OPEN'
+			WHERE r.id=$1::uuid`, runID, siblingID, firstID).
+			Scan(&status, &caseReason, &siblingState, &nextAttempt, &attempts, &leases); err != nil {
+			return err
+		}
+		if status != "WAITING" || caseReason != "IDEMPOTENCY_WINDOW_INSUFFICIENT" {
+			t.Errorf("run status and case reason = %s/%s, want WAITING/IDEMPOTENCY_WINDOW_INSUFFICIENT", status, caseReason)
+		}
+		if siblingState != "READY" || nextAttempt != 1 || attempts != 0 || leases != 0 {
+			t.Errorf("sibling state=%s next attempt=%d attempts=%d leases=%d, want READY/1/0/0",
+				siblingState, nextAttempt, attempts, leases)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAbsentWorkersSpendNoAttempt proves a READY step with no worker creates
 // no attempt and spends no budget.
 func TestAbsentWorkersSpendNoAttempt(t *testing.T) {
