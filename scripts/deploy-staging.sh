@@ -233,9 +233,10 @@ if [[ "$BOOTSTRAP_MODE" == "true" ]]; then
 
   # Headroom & Co-tenant isolation checks
   log "Step 3: Checking system headroom & co-tenant boundaries..."
+  MIN_FREE_RAM_MB="${DEADBOLT_MIN_FREE_RAM_MB:-1024}"
   FREE_RAM_MB=$(free -m 2>/dev/null | awk '/^Mem:/{print $7}' || echo "2048")
-  if [[ "$FREE_RAM_MB" -lt 1024 ]]; then
-    err "INSUFFICIENT MEMORY: Only ${FREE_RAM_MB}MB available, minimum 1024MB required."
+  if [[ "$FREE_RAM_MB" -lt "$MIN_FREE_RAM_MB" ]]; then
+    err "INSUFFICIENT MEMORY: Only ${FREE_RAM_MB}MB available, minimum ${MIN_FREE_RAM_MB}MB required."
     exit 1
   fi
 
@@ -262,9 +263,10 @@ else
 
   # 3. Headroom & Co-tenant isolation checks
   log "Step 3: Checking system headroom & co-tenant boundaries..."
+  MIN_FREE_RAM_MB="${DEADBOLT_MIN_FREE_RAM_MB:-1024}"
   FREE_RAM_MB=$(free -m | awk '/^Mem:/{print $7}')
-  if [[ "$FREE_RAM_MB" -lt 1024 ]]; then
-    err "INSUFFICIENT MEMORY: Only ${FREE_RAM_MB}MB available, minimum 1024MB required."
+  if [[ "$FREE_RAM_MB" -lt "$MIN_FREE_RAM_MB" ]]; then
+    err "INSUFFICIENT MEMORY: Only ${FREE_RAM_MB}MB available, minimum ${MIN_FREE_RAM_MB}MB required."
     exit 1
   fi
 

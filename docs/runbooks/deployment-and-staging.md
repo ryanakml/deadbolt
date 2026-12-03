@@ -315,3 +315,15 @@ Promotion from Staging to Production requires:
 3. **Approval Gate**:
    - Production promotion requires formal sign-off by the release owner.
    - Production infrastructure will not share hosts with other tenants (dedicated multi-AZ deployment).
+
+---
+
+## 8. Re-Provisioned Staging Baseline (#89)
+
+Following the October 2026 cost cleanup, staging was re-provisioned on the shared `x86_64` EC2 host (`ip-172-31-36-111`) alongside `wabrix-staging-*` (formerly `flowdesk-staging`):
+
+- **Domain & Edge**: `deadbolt.nylo.me` routed through `wabrix-staging-caddy-1` (`DEADBOLT_CADDY_CONTAINER=wabrix-staging-caddy-1`) over the external `deadbolt-edge` network, mounting `/opt/deadbolt/caddy:/etc/caddy/deadbolt:ro`.
+- **Host Config & Secrets**: `/etc/deadbolt` (`root:deadbolt-deploy 750`) and `/etc/deadbolt/staging.env` (`root:deadbolt-deploy 640`). GitHub Actions uses `DEADBOLT_DEPLOY_HOST`, `DEADBOLT_DEPLOY_USER`, `DEADBOLT_DEPLOY_SSH_KEY`, and `DEADBOLT_DEPLOY_KNOWN_HOSTS`.
+- **Object Storage & Backups**: Dedicated Cloudflare R2 bucket `deadbolt-staging` (base backups + continuous WAL archiving via `scripts/archive-wal.sh` with `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` for `aws-cli` 2.23+ R2 compatibility, plus daily cron in `/etc/cron.d/deadbolt-backup` retaining 30 daily base backups via `MAX_RETAINED_BASE_BACKUPS=30` per Blueprint §§18 & 27.3; R2 object-level 30-day lifecycle rules for `postgres/wal/` and `artifacts/` are managed in the Cloudflare R2 Dashboard since the host S3 token is scoped to object read/write without `GetBucketLifecycleConfiguration` admin permission).
+- **Identity**: Auth0 OIDC tenant with confidential BFF client (`https://deadbolt.nylo.me/api/auth/callback`) and public PKCE CLI client (`http://127.0.0.1:<port>/callback`).
+- **Resource Budget**: Host provides `1905 MiB` RAM + `4095 MiB` swap and `29 GiB` root disk (`~17 GiB` free before deploy). Because co-tenant `wabrix-staging-*` containers share host memory, Issue #89 records the approved host budget override `DEADBOLT_MIN_FREE_RAM_MB=768` in `/etc/deadbolt/staging.env` (script default remains `1024` for 4 GiB+ hosts). Disk usage alerts should trigger above 80% root utilization, and `scripts/retention.sh` should be run periodically after verifying rollback readiness.

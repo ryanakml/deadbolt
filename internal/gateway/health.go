@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -50,9 +52,15 @@ type TCPNATSChecker struct {
 	addr string
 }
 
-// NewTCPNATSChecker creates a new TCPNATSChecker
+// NewTCPNATSChecker creates a new TCPNATSChecker, normalizing URL schemes (e.g. nats://host:port) to host:port
 func NewTCPNATSChecker(addr string) *TCPNATSChecker {
-	return &TCPNATSChecker{addr: addr}
+	normalized := strings.TrimSpace(addr)
+	if strings.Contains(normalized, "://") {
+		if u, err := url.Parse(normalized); err == nil && u.Host != "" {
+			normalized = u.Host
+		}
+	}
+	return &TCPNATSChecker{addr: normalized}
 }
 
 // IsConnected performs an active TCP dial probe with a short timeout

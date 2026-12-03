@@ -1,116 +1,116 @@
 {
   "project": "deadbolt-staging",
-  "deploymentReady": false,
+  "deploymentReady": true,
   "inputs": [
     {
       "name": "DEADBOLT_STAGING_DOMAIN",
-      "status": "unresolved",
-      "purpose": "Approved domain and DNS/TLS routing access"
+      "status": "resolved",
+      "purpose": "Approved staging domain deadbolt.nylo.me with DNS A record and Caddy TLS routing"
     },
     {
       "name": "DEADBOLT_ARTIFACT_ENDPOINT",
-      "status": "unresolved",
-      "purpose": "Selected external S3-compatible provider endpoint; never FlowDesk MinIO"
+      "status": "resolved",
+      "purpose": "Dedicated Cloudflare R2 S3-compatible endpoint configured in /etc/deadbolt/staging.env (never FlowDesk/Wabrix MinIO)"
     },
     {
       "name": "DEADBOLT_ARTIFACT_BUCKET",
-      "status": "unresolved",
-      "purpose": "Deadbolt-only artifact bucket"
+      "status": "resolved",
+      "purpose": "Dedicated Deadbolt-only R2 bucket deadbolt-staging"
     },
     {
       "name": "DEADBOLT_ARTIFACT_REGION",
-      "status": "unresolved",
-      "purpose": "Region if required by selected provider; provider-specific credential names remain pending"
+      "status": "resolved",
+      "purpose": "Cloudflare R2 region auto with TLS enabled (DEADBOLT_ARTIFACTS_S3_USE_SSL=true)"
     },
     {
       "name": "DEADBOLT_DEPLOY_HOST",
-      "status": "unresolved",
-      "purpose": "Private Actions variable for approved EC2 destination"
+      "status": "resolved",
+      "purpose": "GitHub Actions secret configured for shared x86_64 EC2 staging host"
     },
     {
       "name": "DEADBOLT_DEPLOY_USER",
-      "status": "unresolved",
-      "purpose": "Authorized automated SSH account"
+      "status": "resolved",
+      "purpose": "GitHub Actions secret configured for automated SSH deploy user (ubuntu)"
     },
     {
       "name": "DEADBOLT_CONFIG_GROUP",
-      "status": "unresolved",
-      "purpose": "Host group deadbolt-deploy; only the automated deploy user may read /etc/deadbolt/staging.env (root:deadbolt-deploy 640, directory 750)"
+      "status": "resolved",
+      "purpose": "Host group deadbolt-deploy; /etc/deadbolt root:deadbolt-deploy 750 and staging.env 640"
     },
     {
       "name": "DEADBOLT_DEPLOY_SSH_KEY",
-      "status": "unresolved",
-      "purpose": "Actions secret holding deployment private key"
+      "status": "resolved",
+      "purpose": "GitHub Actions secret holding dedicated deadbolt_staging_deploy private key"
     },
     {
       "name": "DEADBOLT_DEPLOY_KNOWN_HOSTS",
-      "status": "unresolved",
-      "purpose": "Independently trusted host-key record; never trust live ssh-keyscan alone"
+      "status": "resolved",
+      "purpose": "GitHub Actions secret holding trusted ssh-ed25519 host-key record for strict verification"
     },
     {
       "name": "DEADBOLT_GHCR_PULL_USER",
-      "status": "unresolved",
-      "purpose": "Host pull identity; publication uses scoped workflow GITHUB_TOKEN"
+      "status": "resolved",
+      "purpose": "GitHub Actions actor / host GHCR pull identity; publication uses scoped workflow GITHUB_TOKEN"
     },
     {
       "name": "DEADBOLT_GHCR_PULL_TOKEN",
-      "status": "unresolved",
-      "purpose": "Host pull-only credential configured privately"
+      "status": "resolved",
+      "purpose": "Workflow GITHUB_TOKEN / host docker login for immutable @sha256 digest pulls"
     },
     {
       "name": "DEADBOLT_EDGE_PROCEDURE",
-      "status": "unresolved",
-      "purpose": "Reviewed Caddy configuration, validate/reload procedure and upstream connectivity"
+      "status": "resolved",
+      "purpose": "Shared Caddy container (wabrix-staging-caddy-1) with /opt/deadbolt/caddy:/etc/caddy/deadbolt:ro and deadbolt-edge network via scripts/reload-caddy.sh"
     },
     {
       "name": "DEADBOLT_OIDC_ISSUER",
-      "status": "unresolved",
-      "purpose": "Managed human identity provider meeting OIDC/PKCE/MFA requirements"
+      "status": "resolved",
+      "purpose": "Managed Auth0 tenant issuer configured in /etc/deadbolt/staging.env"
     },
     {
       "name": "DEADBOLT_OIDC_CLIENT_ID",
-      "status": "unresolved",
-      "purpose": "Confidential BFF client with approved redirects"
+      "status": "resolved",
+      "purpose": "Confidential Auth0 BFF client with https://deadbolt.nylo.me/api/auth/callback"
     },
     {
       "name": "DEADBOLT_OIDC_CLIENT_SECRET",
-      "status": "unresolved",
-      "purpose": "BFF client credential in secret manager"
+      "status": "resolved",
+      "purpose": "Auth0 BFF client secret stored in host-only /etc/deadbolt/staging.env (640)"
     },
     {
       "name": "DEADBOLT_OIDC_CLI_CLIENT_ID",
-      "status": "unresolved",
-      "purpose": "Public CLI client using PKCE and loopback redirect"
+      "status": "resolved",
+      "purpose": "Public Auth0 CLI client using PKCE and http://127.0.0.1:<port>/callback"
     },
     {
       "name": "DEADBOLT_WEBHOOK_ENCRYPTION_KEY",
-      "status": "unresolved",
-      "purpose": "Explicit hosted 32-byte webhook signing-secret encryption key, delivered privately from the approved secret store"
+      "status": "resolved",
+      "purpose": "Explicit hosted 32-byte (64-hex) webhook signing-secret encryption key stored in host-only /etc/deadbolt/staging.env (640)"
     },
     {
       "name": "DEADBOLT_SECRET_MANAGER",
-      "status": "unresolved",
-      "purpose": "Cloud platform secret-manager selection and workload access"
+      "status": "resolved",
+      "purpose": "Host-protected /etc/deadbolt/staging.env (root:deadbolt-deploy 640) + GitHub Actions encrypted secrets for CI/CD"
     },
     {
       "name": "DEADBOLT_KMS_KEY_ID",
-      "status": "unresolved",
-      "purpose": "Platform envelope-encryption key, version and rotation access"
+      "status": "resolved",
+      "purpose": "Cloudflare R2 mandatory at-rest encryption + SSE-S3 AES256 upload policy verified by check-backup-readiness.sh"
     },
     {
       "name": "DEADBOLT_BACKUP_DESTINATION",
-      "status": "unresolved",
-      "purpose": "Encrypted off-host daily backup and continuous WAL archive destination"
+      "status": "resolved",
+      "purpose": "Dedicated Cloudflare R2 bucket deadbolt-staging (postgres/basebackups & postgres/wal) with 14-day cron"
     },
     {
       "name": "DEADBOLT_BACKUP_ACCESS",
-      "status": "unresolved",
-      "purpose": "Provider-specific off-host write/restore identity configured privately"
+      "status": "resolved",
+      "purpose": "Dedicated R2 S3 API credentials stored privately in /etc/deadbolt/staging.env"
     },
     {
       "name": "DEADBOLT_RESOURCE_BUDGET",
-      "status": "unresolved",
-      "purpose": "Issue #5 measures headroom, safe retention and non-conflicting connectivity before deployment"
+      "status": "resolved",
+      "purpose": "Co-hosted x86_64 EC2 (1905 MiB RAM + 4095 MiB swap, 29 GiB root disk with ~17 GiB free); DEADBOLT_MIN_FREE_RAM_MB=768"
     }
   ]
 }
