@@ -54,10 +54,27 @@ func (s *Service) ReconcileAvailability(ctx context.Context, orgID, envID string
 	})
 }
 func reconcileAvailabilityTx(ctx context.Context, tx storage.Tx, orgID, envID string) error {
-	_, err := tx.Exec(ctx, `UPDATE deployments d SET status = CASE
-WHEN EXISTS (SELECT 1 FROM workflow_channels c WHERE c.environment_id=d.environment_id AND c.active_deployment_id=d.id) THEN 'ACTIVE'
-WHEN EXISTS (SELECT 1 FROM worker_sessions ws JOIN workers w ON w.id=ws.worker_id AND w.organization_id=ws.organization_id JOIN worker_deployments wd ON wd.session_id=ws.id AND wd.organization_id=ws.organization_id WHERE ws.organization_id=$1 AND ws.environment_id=d.environment_id AND ws.revoked_at IS NULL AND ws.expires_at>clock_timestamp() AND w.status='ACTIVE' AND wd.bundle_digest=d.bundle_digest) THEN 'AVAILABLE'
-ELSE 'REGISTERED' END WHERE d.organization_id=$1 AND d.environment_id=$2`, orgID, envID)
+	// Compatible worker polls usually leave the status unchanged. Do not
+	// rewrite and lock every deployment row in the environment on every poll.
+	_, err := tx.Exec(ctx, `
+WITH desired AS (
+    SELECT d.id, d.status AS observed_status, CASE
+        WHEN EXISTS (SELECT 1 FROM workflow_channels c
+            WHERE c.environment_id=d.environment_id AND c.active_deployment_id=d.id) THEN 'ACTIVE'
+        WHEN EXISTS (SELECT 1 FROM worker_sessions ws
+            JOIN workers w ON w.id=ws.worker_id AND w.organization_id=ws.organization_id
+            JOIN worker_deployments wd ON wd.session_id=ws.id AND wd.organization_id=ws.organization_id
+            WHERE ws.organization_id=d.organization_id AND ws.environment_id=d.environment_id
+                AND ws.revoked_at IS NULL AND ws.expires_at>clock_timestamp()
+                AND w.status='ACTIVE' AND wd.bundle_digest=d.bundle_digest) THEN 'AVAILABLE'
+        ELSE 'REGISTERED'
+    END AS status
+    FROM deployments d WHERE d.organization_id=$1 AND d.environment_id=$2
+)
+UPDATE deployments d SET status=desired.status FROM desired
+WHERE d.organization_id=$1 AND d.environment_id=$2 AND d.id=desired.id
+    AND d.status IS NOT DISTINCT FROM desired.observed_status
+    AND d.status IS DISTINCT FROM desired.status`, orgID, envID)
 	if err != nil {
 		return err
 	}

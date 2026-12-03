@@ -58,6 +58,45 @@ and leave the 100-attempt miss open. The full fairness, event reserve,
 broker outage, log pressure, and telemetry outage sequence passed twice
 against a fresh PostgreSQL cluster.
 
+## December 3 claim-path tuning
+
+The pre-tuning [CI reference run](https://github.com/ryanakml/deadbolt/actions/runs/47017498013/job/143950569213)
+held 100 live leases and measured an 11.66 s ready-to-claim p95. Local
+sampling found the largest group of observed PostgreSQL locks on environment
+admission. Claim also repeated a lease count for a pool even though the
+environment cap already covers those leases. Compatibility reconciliation
+rewrote deployment rows on worker polls with a stable inventory.
+
+The tuned path skips unchanged deployment writes, counts live leases once
+per environment, and reuses the parsed immutable deployment manifest.
+The [first tuning CI run](https://github.com/ryanakml/deadbolt/actions/runs/47019658396/job/143957871599)
+still missed the target at 4.53 s p95. The next change selects and claims
+ordinary work in one admission transaction, so concurrent workers avoid
+starting from stale copies of the same candidate set. For artifact-backed
+work, the scheduler releases admission locks before provider I/O and
+revalidates the candidate in a new transaction. The stalled-provider
+regression checks that a separate ordinary claim can proceed while the
+object store waits. Environment caps and tenant scoping continue to apply.
+
+Each variant used three runs with the same fixture driver and warm
+PostgreSQL 16.16 database, with one production control-plane process at a
+time. Each control plane had 4 vCPU and 8 GiB container limits, PostgreSQL
+had 2 vCPU and 1.5 GiB, and NATS was connected. The local Docker VM had
+3.89 GiB total memory.
+
+| Ready-to-claim p95, 100 attempts per run |   Run 1 |   Run 2 |   Run 3 |
+| ---------------------------------------- | ------: | ------: | ------: |
+| Before tuning                            | 2.005 s | 1.900 s | 2.458 s |
+| Fewer writes and repeated reads          | 1.984 s | 1.865 s | 1.726 s |
+| Ordinary claims in one transaction       | 0.995 s | 1.057 s | 0.786 s |
+
+All three single-transaction runs held 50 live leases per environment and
+met the other p95 targets. Acceptance ranged from 117 to 142 ms, Inspector
+visibility from 76 to 82 ms, overdue timers from 101 to 198 ms, and
+expired lease replacement from 285 to 554 ms excluding retry backoff.
+Use the final CI job and release candidate evidence to verify the target
+on the reference profile.
+
 ## Storage and signals
 
 The warm local fixture database grew by 999,424 bytes during the saturation

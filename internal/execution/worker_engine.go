@@ -1051,9 +1051,8 @@ type claimMatch struct {
 }
 
 // pendingClaim snapshots one candidate plus its immutable artifact
-// requirements while TX A holds locks. Provider verification runs after TX A
-// commits (no authoritative Claim transaction open); TX B revalidates before
-// claiming so stale snapshots are never claimed.
+// requirements under admission locks. Artifact-backed snapshots are verified
+// after releasing those locks and revalidated before granting a claim.
 type pendingClaim struct {
 	match           claimMatch
 	assignmentInput any
@@ -1115,6 +1114,137 @@ func (e *WorkerEngine) verifyPendingClaimsOutsideTx(ctx context.Context, orgID s
 	return nil
 }
 
+func mapClaimInput(ctx context.Context, tx storage.Tx, organizationID string, match claimMatch, manifest deploymentManifest) (any, error) {
+	assignmentInput := match.input
+	var targetNode *workflowNode
+	for _, wf := range manifest.Workflows {
+		if wf.Name != match.workflowName {
+			continue
+		}
+		for i := range wf.Nodes {
+			if wf.Nodes[i].ID == match.nodeID {
+				targetNode = &wf.Nodes[i]
+				break
+			}
+		}
+		break
+	}
+	if targetNode != nil && targetNode.Input != nil {
+		outRows, err := tx.Query(ctx, `SELECT node_id, output FROM run_steps
+			WHERE run_id=$1::uuid AND organization_id=$2::uuid AND output IS NOT NULL`,
+			match.runID, organizationID)
+		if err != nil {
+			return nil, fmt.Errorf("load mapped outputs: %w", err)
+		}
+		outputsMap := make(map[string]any)
+		for outRows.Next() {
+			var nodeID string
+			var rawOutput []byte
+			if err := outRows.Scan(&nodeID, &rawOutput); err != nil {
+				outRows.Close()
+				return nil, err
+			}
+			var output any
+			if err := json.Unmarshal(rawOutput, &output); err != nil {
+				outRows.Close()
+				return nil, fmt.Errorf("decode mapped step output: %w", err)
+			}
+			outputsMap[nodeID] = output
+		}
+		if err := outRows.Err(); err != nil {
+			outRows.Close()
+			return nil, err
+		}
+		outRows.Close()
+		mapped, err := contracts.MapInput(targetNode.Input, match.input, outputsMap)
+		if err != nil {
+			return nil, fmt.Errorf("map task input: %w", err)
+		}
+		inputSchema, _ := manifest.taskSchemas(match.workflowName, match.nodeID)
+		if inputSchema != nil && contracts.ValidatePayload(inputSchema, mapped) != nil {
+			return nil, fmt.Errorf("map task input: %w", ErrSchemaViolation)
+		}
+		assignmentInput = mapped
+	}
+	return assignmentInput, nil
+}
+
+func selectClaimCandidatesTx(ctx context.Context, tx storage.Tx, session *worker.WorkerSessionContext, claimLimit int, effectivePool string) ([]pendingClaim, error) {
+	var pending []pendingClaim
+	query := `SELECT rs.id::text, rs.run_id::text, rs.node_id, r.input,
+				d.bundle_digest, d.manifest, r.workflow_name, r.deadline_at, rs.environment_id::text
+			FROM runs r
+			JOIN run_steps rs ON rs.run_id=r.id AND rs.organization_id=r.organization_id
+			JOIN deployments d ON d.id=r.deployment_id AND d.organization_id=r.organization_id
+			JOIN worker_deployments wd ON wd.session_id=$1::uuid AND wd.bundle_digest=d.bundle_digest
+			JOIN worker_sessions candidate_ws ON candidate_ws.id=wd.session_id
+			JOIN workers candidate_w ON candidate_w.id=candidate_ws.worker_id
+			WHERE rs.organization_id=$2::uuid AND rs.environment_id=$3::uuid
+				AND rs.kind='task'
+				AND (candidate_w.pool_name=$5 OR $5 = '' OR candidate_w.pool_name='default')
+				AND rs.state='READY' AND rs.eligible_at <= clock_timestamp()
+				AND (r.status IN ('QUEUED','RUNNING') OR (r.status='WAITING' AND r.reason_code='QUOTA_WAIT'))
+				AND r.pause_requested = false
+				AND (r.deadline_at IS NULL OR clock_timestamp() < r.deadline_at)
+				AND NOT EXISTS (SELECT 1 FROM reconciliation_cases rc
+					JOIN run_steps hrs ON hrs.id=rc.step_id AND hrs.organization_id=rc.organization_id
+					WHERE hrs.run_id=rs.run_id AND hrs.organization_id=rs.organization_id
+						AND rc.organization_id=$2::uuid AND rc.status='OPEN')
+			ORDER BY rs.eligible_at, rs.id
+			LIMIT $4
+			FOR UPDATE OF r, rs SKIP LOCKED`
+	args := []any{session.SessionID, session.OrganizationID, session.EnvironmentID, claimLimit, effectivePool}
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("select claim candidates: %w", err)
+	}
+	var matches []claimMatch
+	for rows.Next() {
+		var m claimMatch
+		var inputJSON []byte
+		if err := rows.Scan(&m.stepID, &m.runID, &m.nodeID, &inputJSON, &m.bundle, &m.manifest, &m.workflowName, &m.runDeadline, &m.environmentID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if len(inputJSON) > 0 {
+			if err := json.Unmarshal(inputJSON, &m.input); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("decode run input: %w", err)
+			}
+		}
+		matches = append(matches, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	for _, m := range matches {
+		var manifest deploymentManifest
+		if err := json.Unmarshal(m.manifest, &manifest); err != nil {
+			return nil, fmt.Errorf("decode deployment manifest: %w", err)
+		}
+		entrypoint, timeoutMs := manifest.taskPolicy(m.workflowName, m.nodeID)
+		policy := manifest.taskRetryPolicy(m.workflowName, m.nodeID)
+		if policy.TimeoutMs > 0 {
+			timeoutMs = policy.TimeoutMs
+		}
+		assignmentInput, err := mapClaimInput(ctx, tx, session.OrganizationID, m, manifest)
+		if err != nil {
+			return nil, err
+		}
+		pending = append(pending, pendingClaim{
+			match: m, assignmentInput: assignmentInput,
+			refs:     artifacts.CollectArtifactRefs(assignmentInput),
+			manifest: manifest, entrypoint: entrypoint,
+			timeoutMs: timeoutMs, policy: policy,
+		})
+	}
+	return pending, nil
+}
+
+var errClaimArtifactsNeedVerification = errors.New("claim requires artifact verification outside the admission transaction")
+
 func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionContext, req *worker.PollRequestDTO) (*worker.PollResponseDTO, error) {
 	started := time.Now()
 	if req.WorkerID != session.WorkerID || req.SessionID != session.SessionID {
@@ -1138,9 +1268,6 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 
 	var reconciledRuns []string
 
-	// TX A snapshots candidates plus immutable artifact requirements and
-	// commits before any provider I/O. No authoritative Claim transaction
-	// remains open while S3 HEAD/GET/hash runs below.
 	effectivePool := session.PoolName
 	if effectivePool == "" {
 		effectivePool = "default"
@@ -1156,135 +1283,7 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 	if session.EnvironmentID == "" {
 		return &worker.PollResponseDTO{ProtocolVersion: worker.ProtocolVersion, RequestID: req.RequestID, Assignments: assignments}, nil
 	}
-	snapshotErr := e.pool.WithTenantTx(ctx, session.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
-		query := `SELECT rs.id::text, rs.run_id::text, rs.node_id, r.input,
-					d.bundle_digest, d.manifest, r.workflow_name, r.deadline_at, rs.environment_id::text
-				FROM run_steps rs
-				JOIN runs r ON r.id=rs.run_id AND r.organization_id=rs.organization_id
-				JOIN deployments d ON d.id=r.deployment_id AND d.organization_id=r.organization_id
-				JOIN worker_deployments wd ON wd.session_id=$1::uuid AND wd.bundle_digest=d.bundle_digest
-				JOIN worker_sessions candidate_ws ON candidate_ws.id=wd.session_id
-				JOIN workers candidate_w ON candidate_w.id=candidate_ws.worker_id
-				WHERE rs.organization_id=$2::uuid AND rs.environment_id=$3::uuid
-					AND rs.kind='task'
-					AND (candidate_w.pool_name=$5 OR $5 = '' OR candidate_w.pool_name='default')
-					AND rs.state='READY' AND rs.eligible_at <= clock_timestamp()
-					AND (r.status IN ('QUEUED','RUNNING') OR (r.status='WAITING' AND r.reason_code='QUOTA_WAIT'))
-					AND r.pause_requested = false
-					AND (r.deadline_at IS NULL OR clock_timestamp() < r.deadline_at)
-					AND NOT EXISTS (SELECT 1 FROM reconciliation_cases rc
-						JOIN run_steps hrs ON hrs.id=rc.step_id AND hrs.organization_id=rc.organization_id
-						WHERE hrs.run_id=rs.run_id AND hrs.organization_id=rs.organization_id
-							AND rc.organization_id=$2::uuid AND rc.status='OPEN')
-				ORDER BY rs.eligible_at, rs.id
-				LIMIT $4
-				FOR UPDATE OF r, rs SKIP LOCKED`
-		args := []any{session.SessionID, session.OrganizationID, session.EnvironmentID, req.AvailableSlots, effectivePool}
-		rows, err := tx.Query(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("snapshot claim candidates: %w", err)
-		}
-		var matches []claimMatch
-		for rows.Next() {
-			var m claimMatch
-			var inputJSON []byte
-			if err := rows.Scan(&m.stepID, &m.runID, &m.nodeID, &inputJSON, &m.bundle, &m.manifest, &m.workflowName, &m.runDeadline, &m.environmentID); err != nil {
-				rows.Close()
-				return err
-			}
-			if len(inputJSON) > 0 {
-				if err := json.Unmarshal(inputJSON, &m.input); err != nil {
-					rows.Close()
-					return fmt.Errorf("decode run input: %w", err)
-				}
-			}
-			matches = append(matches, m)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		for _, m := range matches {
-			var manifest deploymentManifest
-			if err := json.Unmarshal(m.manifest, &manifest); err != nil {
-				return fmt.Errorf("decode deployment manifest: %w", err)
-			}
-			entrypoint, timeoutMs := manifest.taskPolicy(m.workflowName, m.nodeID)
-			policy := manifest.taskRetryPolicy(m.workflowName, m.nodeID)
-			if policy.TimeoutMs > 0 {
-				timeoutMs = policy.TimeoutMs
-			}
-			assignmentInput := m.input
-			var targetNode *workflowNode
-			for _, wf := range manifest.Workflows {
-				if wf.Name != m.workflowName {
-					continue
-				}
-				for i := range wf.Nodes {
-					if wf.Nodes[i].ID == m.nodeID {
-						targetNode = &wf.Nodes[i]
-						break
-					}
-				}
-				break
-			}
-			if targetNode != nil && targetNode.Input != nil {
-				outRows, err := tx.Query(ctx, `SELECT node_id, output FROM run_steps
-					WHERE run_id=$1::uuid AND organization_id=$2::uuid AND output IS NOT NULL`,
-					m.runID, session.OrganizationID)
-				if err != nil {
-					return fmt.Errorf("snapshot mapped outputs: %w", err)
-				}
-				outputsMap := make(map[string]any)
-				for outRows.Next() {
-					var nodeID string
-					var rawOutput []byte
-					if err := outRows.Scan(&nodeID, &rawOutput); err != nil {
-						outRows.Close()
-						return err
-					}
-					var output any
-					if err := json.Unmarshal(rawOutput, &output); err != nil {
-						outRows.Close()
-						return fmt.Errorf("decode mapped step output: %w", err)
-					}
-					outputsMap[nodeID] = output
-				}
-				if err := outRows.Err(); err != nil {
-					outRows.Close()
-					return err
-				}
-				outRows.Close()
-				mapped, err := contracts.MapInput(targetNode.Input, m.input, outputsMap)
-				if err != nil {
-					return fmt.Errorf("map task input: %w", err)
-				}
-				inputSchema, _ := manifest.taskSchemas(m.workflowName, m.nodeID)
-				if inputSchema != nil && contracts.ValidatePayload(inputSchema, mapped) != nil {
-					return fmt.Errorf("map task input: %w", ErrSchemaViolation)
-				}
-				assignmentInput = mapped
-			}
-			pending = append(pending, pendingClaim{
-				match: m, assignmentInput: assignmentInput,
-				refs:     artifacts.CollectArtifactRefs(assignmentInput),
-				manifest: manifest, entrypoint: entrypoint,
-				timeoutMs: timeoutMs, policy: policy,
-			})
-		}
-		return nil
-	})
-	if snapshotErr != nil {
-		return nil, snapshotErr
-	}
-	// Provider verification with no authoritative Claim DB transaction open.
-	// A slow or blocked object store must not stall execution coordination.
-	if err := e.verifyPendingClaimsOutsideTx(ctx, session.OrganizationID, pending); err != nil {
-		return nil, err
-	}
-
-	err := e.pool.WithTenantTx(ctx, session.OrganizationID, func(ctx context.Context, tx storage.Tx) error {
+	claimTx := func(ctx context.Context, tx storage.Tx) error {
 		// Serialize admission before locking runs and their steps, then derive
 		// capacity from live leases while holding that admission row.
 		// The admission scope is always the worker's own environment:
@@ -1352,32 +1351,9 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				return err
 			}
 		}
-		// The MVP worker/task boundary is two concurrent assignments per
-		// session. The worker may advertise fewer free slots, but cannot raise
-		// the server-side cap by sending an arbitrary value.
-		claimLimit := req.AvailableSlots
-		if claimLimit > worker.DefaultSlots {
-			claimLimit = worker.DefaultSlots
-		}
-		if remaining := maxConcurrency - activeLeases; remaining < claimLimit {
-			claimLimit = remaining
-		}
-		var poolActiveLeases int
-		if environmentID != "" {
-			if err := tx.QueryRow(ctx, `SELECT count(*)
-				FROM task_leases l
-				JOIN run_steps rs ON rs.id=l.step_id AND rs.organization_id=l.organization_id
-				JOIN worker_sessions leased_ws ON leased_ws.id=l.session_id
-				JOIN workers leased_w ON leased_w.id=leased_ws.worker_id
-				WHERE rs.environment_id=$1::uuid AND rs.organization_id=$2::uuid
-				  AND leased_w.pool_name=$3 AND clock_timestamp() < l.expires_at`,
-				environmentID, session.OrganizationID, effectivePool).Scan(&poolActiveLeases); err != nil {
-				return err
-			}
-			if remaining := maxConcurrency - poolActiveLeases; remaining < claimLimit {
-				claimLimit = remaining
-			}
-		}
+		// A worker can claim at most two assignments per poll. All pools
+		// share the environment cap, which already counts each pool's leases.
+		claimLimit := min(req.AvailableSlots, worker.DefaultSlots, maxConcurrency-activeLeases)
 		if claimLimit <= 0 {
 			// Keep accepted work queued with an explicit durable reason. The
 			// candidate query above includes this state, so capacity becoming
@@ -1399,13 +1375,29 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 			return nil
 		}
 
-		// TX B reuses TX A snapshots and never runs provider I/O. Candidates
-		// that became READY after the snapshot wait for the next poll so the
-		// authoritative claim never waits for S3 while holding locks.
+		// Ordinary claims select and grant work in the same admission
+		// transaction. Artifact-backed claims release all locks before
+		// provider I/O, then enter a new transaction to revalidate.
+		fresh := pending == nil
+		if fresh {
+			candidates, err := selectClaimCandidatesTx(ctx, tx, session, claimLimit, effectivePool)
+			if err != nil {
+				return err
+			}
+			pending = candidates
+			for _, candidate := range pending {
+				if len(candidate.refs) > 0 {
+					return errClaimArtifactsNeedVerification
+				}
+			}
+		}
 		if len(pending) > claimLimit {
 			pending = pending[:claimLimit]
 		}
 
+		// Candidate selection excludes existing holds. A hold opened by
+		// this transaction also fences siblings already in the batch.
+		heldRuns := make(map[string]struct{})
 		for _, pc := range pending {
 			match := pc.match
 			// Defense in depth: never transition work outside the worker's
@@ -1413,16 +1405,36 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 			if match.environmentID != session.EnvironmentID {
 				continue
 			}
-			var manifest deploymentManifest
-			if err := json.Unmarshal(match.manifest, &manifest); err != nil {
-				return fmt.Errorf("decode deployment manifest: %w", err)
+			if _, held := heldRuns[match.runID]; held {
+				continue
 			}
-			entrypoint, timeoutMs := manifest.taskPolicy(match.workflowName, match.nodeID)
-			policy := manifest.taskRetryPolicy(match.workflowName, match.nodeID)
-			// Prefer normalized timeout for window/deadline guards.
-			if policy.TimeoutMs > 0 {
-				timeoutMs = policy.TimeoutMs
+			if !fresh {
+				// Lock the run before the step and discard a stale snapshot
+				// before any reconciliation or attempt state is changed.
+				var ready bool
+				err := tx.QueryRow(ctx, `SELECT true FROM runs r
+					JOIN run_steps rs ON rs.organization_id=r.organization_id AND rs.run_id=r.id
+					JOIN deployments d ON d.organization_id=r.organization_id AND d.id=r.deployment_id
+					JOIN worker_deployments wd ON wd.organization_id=d.organization_id
+						AND wd.bundle_digest=d.bundle_digest AND wd.session_id=$4::uuid
+					WHERE r.id=$1::uuid AND rs.id=$2::uuid AND r.organization_id=$3::uuid
+						AND rs.state='READY' AND NOT r.pause_requested
+						AND (r.status IN ('QUEUED','RUNNING') OR (r.status='WAITING' AND r.reason_code='QUOTA_WAIT'))
+						AND (r.deadline_at IS NULL OR clock_timestamp() < r.deadline_at)
+						AND NOT EXISTS (SELECT 1 FROM reconciliation_cases rc
+							JOIN run_steps hrs ON hrs.id=rc.step_id AND hrs.organization_id=rc.organization_id
+							WHERE hrs.run_id=r.id AND hrs.organization_id=r.organization_id AND rc.status='OPEN')
+					FOR UPDATE OF r, rs`, match.runID, match.stepID, session.OrganizationID, session.SessionID).Scan(&ready)
+				if errors.Is(err, pgx.ErrNoRows) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
 			}
+			// The deployment is immutable and was parsed during selection.
+			manifest := pc.manifest
+			entrypoint, timeoutMs, policy := pc.entrypoint, pc.timeoutMs, pc.policy
 			// First-claim idempotency expiry: set once, never extend (Blueprint §14.1).
 			// Legacy steps that already have attempts but no persisted deadline
 			// resolve the ORIGINAL first-claim deadline instead of minting
@@ -1439,6 +1451,7 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				if err := routeStepToReconciliationTx(ctx, tx, session.OrganizationID, environmentID, match.runID, match.stepID, match.nodeID, nil, holdReason, evidence); err != nil {
 					return err
 				}
+				heldRuns[match.runID] = struct{}{}
 				reconciledRuns = append(reconciledRuns, match.runID)
 				continue
 			}
@@ -1453,72 +1466,24 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				if err := routeStepToReconciliationTx(ctx, tx, session.OrganizationID, environmentID, match.runID, match.stepID, match.nodeID, nil, "IDEMPOTENCY_WINDOW_INSUFFICIENT", evidence); err != nil {
 					return err
 				}
+				heldRuns[match.runID] = struct{}{}
 				reconciledRuns = append(reconciledRuns, match.runID)
 				continue
 			}
-			assignmentInput := match.input
-			var targetNode *workflowNode
-			for _, wf := range manifest.Workflows {
-				if wf.Name != match.workflowName {
-					continue
-				}
-				for i := range wf.Nodes {
-					if wf.Nodes[i].ID == match.nodeID {
-						targetNode = &wf.Nodes[i]
-						break
-					}
-				}
-				break
-			}
-			if targetNode != nil && targetNode.Input != nil {
-				outRows, err := tx.Query(ctx, `SELECT node_id, output FROM run_steps
-					WHERE run_id=$1::uuid AND organization_id=$2::uuid AND output IS NOT NULL`,
-					match.runID, session.OrganizationID)
+			assignmentInput, currentRefs := pc.assignmentInput, pc.refs
+			if !fresh {
+				var err error
+				assignmentInput, err = mapClaimInput(ctx, tx, session.OrganizationID, match, manifest)
 				if err != nil {
-					return fmt.Errorf("load mapped step outputs: %w", err)
-				}
-				outputsMap := make(map[string]any)
-				for outRows.Next() {
-					var nodeID string
-					var rawOutput []byte
-					if err := outRows.Scan(&nodeID, &rawOutput); err != nil {
-						outRows.Close()
-						return err
-					}
-					var output any
-					if err := json.Unmarshal(rawOutput, &output); err != nil {
-						outRows.Close()
-						return fmt.Errorf("decode mapped step output: %w", err)
-					}
-					outputsMap[nodeID] = output
-				}
-				if err := outRows.Err(); err != nil {
-					outRows.Close()
 					return err
 				}
-				outRows.Close()
-				mapped, err := contracts.MapInput(targetNode.Input, match.input, outputsMap)
-				if err != nil {
-					return fmt.Errorf("map task input: %w", err)
+				currentRefs = artifacts.CollectArtifactRefs(assignmentInput)
+				if !equalRefSets(currentRefs, pc.refs) {
+					continue
 				}
-				inputSchema, _ := manifest.taskSchemas(match.workflowName, match.nodeID)
-				if inputSchema != nil && contracts.ValidatePayload(inputSchema, mapped) != nil {
-					return fmt.Errorf("map task input: %w", ErrSchemaViolation)
-				}
-				assignmentInput = mapped
 			}
-
-			// TX B revalidation: the snapshot's artifact requirements must still
-			// apply. Mapping is recomputed under canonical locks; a drift
-			// means the pre-verification is stale, so this candidate waits for
-			// the next poll instead of claiming stale data.
-			currentRefs := artifacts.CollectArtifactRefs(assignmentInput)
-			if !equalRefSets(currentRefs, pc.refs) {
-				continue
-			}
-			// Consumer integrity admission uses the provider verification that
-			// ran after TX A committed (no Claim transaction open). Here we
-			// only revalidate durable DB state and never touch S3.
+			// Provider verification ran after releasing the admission locks.
+			// Here we only revalidate durable DB state.
 			if len(currentRefs) > 0 {
 				if !pc.verified {
 					missing := currentRefs
@@ -1592,16 +1557,6 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 				}
 			}
 
-			// Canonical lock order: lock run before step (Blueprint §11.2)
-			// and block claims committed after pause request.
-			var pauseReq bool
-			if err := tx.QueryRow(ctx, `SELECT pause_requested FROM runs WHERE id=$1::uuid AND organization_id=$2::uuid FOR UPDATE`, match.runID, session.OrganizationID).Scan(&pauseReq); err != nil {
-				return err
-			}
-			if pauseReq {
-				continue
-			}
-
 			var epoch int64
 			var attemptNumber int
 			if err := tx.QueryRow(ctx, `UPDATE run_steps
@@ -1663,7 +1618,16 @@ func (e *WorkerEngine) Claim(ctx context.Context, session *worker.WorkerSessionC
 			}
 		}
 		return nil
-	})
+	}
+	err := e.pool.WithTenantTx(ctx, session.OrganizationID, claimTx)
+	if errors.Is(err, errClaimArtifactsNeedVerification) {
+		// The admission transaction rolled back, so discard its notifications.
+		reconciledRuns = nil
+		if err := e.verifyPendingClaimsOutsideTx(ctx, session.OrganizationID, pending); err != nil {
+			return nil, err
+		}
+		err = e.pool.WithTenantTx(ctx, session.OrganizationID, claimTx)
+	}
 	if err != nil {
 		return nil, err
 	}
