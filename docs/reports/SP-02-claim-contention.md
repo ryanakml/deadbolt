@@ -214,3 +214,7 @@ deadlocks, zero duplicate ownership, sub-millisecond scheduler plans, and
 bounded buffers. The M0 advisory-lock spike path is superseded by the engine
 Claim/lease design; the M0 section above remains for history. Re-measure on
 CI hardware at higher run volumes before M6 if contention signals appear.
+
+## V1 remeasurement
+
+See the [V1 capacity profile](V1-capacity-profile.md) for the current two-environment load fixture, measurements, and release follow-up.
